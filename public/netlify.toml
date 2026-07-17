@@ -1,0 +1,36 @@
+[build]
+  command = "npm run build"
+  publish = "out"
+
+[[headers]]
+  for = "/*"
+  [headers.values]
+    Access-Control-Allow-Origin = "*"
+    Access-Control-Allow-Headers = "Content-Type, Authorization, X-Requested-With"
+    Access-Control-Allow-Methods = "GET, POST, OPTIONS, PUT, PATCH, DELETE"
+
+[[headers]]
+  for = "/embed/*"
+  [headers.values]
+    Content-Security-Policy = "frame-ancestors *"
+    X-Frame-Options = "ALLOWALL"
+
+[[redirects]]
+  from = "/embed"
+  to = "/embed/fallback.html"
+  status = 200
+
+[[redirects]]
+  from = "/embed/"
+  to = "/embed/fallback.html"
+  status = 200
+
+[[redirects]]
+  from = "/embed/:botId"
+  to = "/embed/fallback.html"
+  status = 200
+
+[[redirects]]
+  from = "/embed/:botId/*"
+  to = "/embed/fallback.html"
+  status = 200
