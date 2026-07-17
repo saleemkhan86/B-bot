@@ -345,13 +345,16 @@ export default function EmbedPageClient({ botId }: { botId: string }) {
         }
 
         #bb-input-tray {
-          padding: 14px;
+          padding: 14px 22px 14px 14px;
           background: white;
           border-top: 1px solid #f1f5f9;
           display: flex;
           gap: 10px;
           align-items: center;
           flex-shrink: 0;
+          position: relative;
+          z-index: 10;
+          pointer-events: auto;
         }
         #bb-input {
           flex: 1;
@@ -384,6 +387,9 @@ export default function EmbedPageClient({ botId }: { botId: string }) {
           transition: transform 0.2s ease, background 0.2s ease, box-shadow 0.2s ease;
           box-shadow: 0 2px 8px rgba(99,102,241,0.3);
           flex-shrink: 0;
+          position: relative;
+          z-index: 11;
+          pointer-events: auto;
         }
         #bb-send:hover { transform: scale(1.05); background: #4f46e5; }
         #bb-send:active { transform: scale(0.95); }

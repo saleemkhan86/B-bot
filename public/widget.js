@@ -55,6 +55,7 @@
     'box-shadow: 0 12px 24px rgba(0,0,0,0.15), 0 4px 12px rgba(0,0,0,0.10);',
     'z-index: 999999;',
     'display: none;',
+    'pointer-events: auto;',
     'transition: opacity 0.2s ease-in-out;',
     'max-width: calc(100vw - 40px);',
     'max-height: calc(100vh - 130px);'
@@ -103,6 +104,7 @@
   launcher.addEventListener('click', function () {
     if (iframe.style.display === 'none') {
       iframe.style.display = 'block';
+      launcher.style.display = 'none';
     } else {
       iframe.style.display = 'none';
     }
@@ -116,8 +118,10 @@
     if (event.data && (event.data.type === 'toggle-widget' || event.data.type === 'BBOT_TOGGLE')) {
       if (event.data.isOpen === false) {
         iframe.style.display = 'none';
+        launcher.style.display = 'flex';
       } else if (event.data.isOpen === true) {
         iframe.style.display = 'block';
+        launcher.style.display = 'none';
       }
     }
   });
