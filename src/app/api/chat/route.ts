@@ -1,7 +1,7 @@
 import { NextResponse, NextRequest } from 'next/server';
 import { createClient } from '@/utils/supabase/server';
 
-export const dynamic = 'force-static';
+export const dynamic = 'force-dynamic';
 
 // ── Groq API config ──────────────────────────────────────────
 // Uses the OpenAI-compatible REST endpoint — no SDK needed.
@@ -9,14 +9,31 @@ const GROQ_API_URL = 'https://api.groq.com/openai/v1/chat/completions';
 const DEFAULT_GROQ_MODEL = 'llama-3.3-70b-versatile';
 
 // ── CORS ──────────────────────────────────────────────────────
-// Dynamically mirrors the request origin so the API works from
-// both the production embed (fawz1.netlify.app) and local dev.
-function getChatCorsHeaders(request: NextRequest) {
+function getChatCorsHeaders(request: Request) {
   const origin = request.headers.get('origin');
+  const allowedOrigins = [
+    'https://estateflow11.netlify.app',
+    'http://localhost:5173',
+    'http://localhost:3000',
+    'http://127.0.0.1:5173',
+    'http://127.0.0.1:3000',
+    'null'
+  ];
+
+  let allowedOrigin = 'https://estateflow11.netlify.app'; // fallback
+  if (origin) {
+    const isAllowed = allowedOrigins.includes(origin) ||
+      origin.startsWith('http://localhost:') ||
+      origin.startsWith('http://127.0.0.1:');
+    if (isAllowed) {
+      allowedOrigin = origin;
+    }
+  }
+
   return {
-    'Access-Control-Allow-Origin': origin || '*',
+    'Access-Control-Allow-Origin': allowedOrigin,
     'Access-Control-Allow-Methods': 'POST, GET, OPTIONS',
-    'Access-Control-Allow-Headers': 'Content-Type',
+    'Access-Control-Allow-Headers': 'Content-Type, Authorization',
     'Access-Control-Allow-Credentials': 'true',
     'Access-Control-Max-Age': '86400',
     'Vary': 'Origin',
@@ -90,6 +107,7 @@ function cleanupRateLimits() {
 
 export async function POST(request: NextRequest) {
   cleanupRateLimits();
+  const corsHeaders = getChatCorsHeaders(request);
 
   try {
     let body: unknown;
@@ -98,7 +116,7 @@ export async function POST(request: NextRequest) {
     } catch {
       return NextResponse.json(
         { error: 'Invalid or empty JSON body' },
-        { status: 400 }
+        { status: 400, headers: corsHeaders }
       );
     }
 
@@ -107,7 +125,7 @@ export async function POST(request: NextRequest) {
     if (!bot_id || !session_id || !message_text) {
       return NextResponse.json(
         { error: 'Missing required fields: bot_id, session_id, message_text' },
-        { status: 400 }
+        { status: 400, headers: corsHeaders }
       );
     }
 
@@ -115,7 +133,7 @@ export async function POST(request: NextRequest) {
     if (isRateLimited(session_id)) {
       return NextResponse.json(
         { error: 'Too many requests. Please wait a moment before sending another message.' },
-        { status: 429 }
+        { status: 429, headers: corsHeaders }
       );
     }
 
@@ -124,7 +142,7 @@ export async function POST(request: NextRequest) {
       console.log('Chat API: Client disconnected before processing. Skipping.');
       return NextResponse.json(
         { error: 'Request aborted by client' },
-        { status: 499 }
+        { status: 499, headers: corsHeaders }
       );
     }
 
@@ -146,7 +164,7 @@ export async function POST(request: NextRequest) {
           console.error('Chat API: Error fetching bot from Supabase:', res.error);
           return NextResponse.json(
             { error: 'Failed to retrieve bot context.' },
-            { status: 500 }
+            { status: 500, headers: corsHeaders }
           );
         }
 
@@ -158,7 +176,7 @@ export async function POST(request: NextRequest) {
         console.error('Chat API: Supabase connection failed:', dbErr);
         return NextResponse.json(
           { error: 'Database connection failed' },
-          { status: 500 }
+          { status: 500, headers: corsHeaders }
         );
       }
     }
@@ -185,7 +203,7 @@ export async function POST(request: NextRequest) {
       console.error('Chat API: Groq API key is missing.');
       return NextResponse.json(
         { error: 'API Key resolution failed. Set GROQ_API_KEY in .env' },
-        { status: 400 }
+        { status: 400, headers: corsHeaders }
       );
     }
 
@@ -196,7 +214,7 @@ export async function POST(request: NextRequest) {
         console.log('Chat API: Client disconnected before Groq call. Skipping.');
         return NextResponse.json(
           { error: 'Request aborted by client' },
-          { status: 499 }
+          { status: 499, headers: corsHeaders }
         );
       }
 
@@ -230,13 +248,13 @@ export async function POST(request: NextRequest) {
         if (groqResponse.status === 429) {
           return NextResponse.json(
             { error: 'AI rate limit reached. Please wait a moment.' },
-            { status: 429 }
+            { status: 429, headers: corsHeaders }
           );
         }
 
         return NextResponse.json(
           { error: 'AI service communication failed' },
-          { status: 500 }
+          { status: 500, headers: corsHeaders }
         );
       }
 
@@ -250,13 +268,13 @@ export async function POST(request: NextRequest) {
         console.log('Chat API: Client disconnected during Groq call. Aborting gracefully.');
         return NextResponse.json(
           { error: 'Request aborted by client' },
-          { status: 499 }
+          { status: 499, headers: corsHeaders }
         );
       }
       console.error('Chat API: Groq API call failed:', aiErr);
       return NextResponse.json(
         { error: 'AI service communication failed' },
-        { status: 500 }
+        { status: 500, headers: corsHeaders }
       );
     }
 
@@ -305,7 +323,7 @@ export async function POST(request: NextRequest) {
       }
     })();
 
-    return NextResponse.json({ response: botResponseText });
+    return NextResponse.json({ response: botResponseText }, { headers: corsHeaders });
   } catch (err: unknown) {
     // Client disconnected (ECONNRESET) — log cleanly, don't treat as a crash
     const isAbort =
@@ -314,17 +332,17 @@ export async function POST(request: NextRequest) {
       request.signal.aborted;
     if (isAbort) {
       console.log('Chat API: Client connection reset/aborted. No action needed.');
-      return NextResponse.json({ error: 'Connection reset' }, { status: 499 });
+      return NextResponse.json({ error: 'Connection reset' }, { status: 499, headers: corsHeaders });
     }
     console.error('Chat API: Critical error:', err);
     const message = err instanceof Error ? err.message : 'Unknown error';
     return NextResponse.json(
       { error: 'Internal processing error', details: message },
-      { status: 500 }
+      { status: 500, headers: corsHeaders }
     );
   }
 }
 
-export async function GET(_request: NextRequest) {
-  return NextResponse.json({ status: 'OK', message: 'API is online' });
+export async function GET(request: NextRequest) {
+  return NextResponse.json({ status: 'OK', message: 'API is online' }, { headers: getChatCorsHeaders(request) });
 }
