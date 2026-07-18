@@ -9,22 +9,22 @@ const GROQ_API_URL = 'https://api.groq.com/openai/v1/chat/completions';
 const DEFAULT_GROQ_MODEL = 'llama-3.3-70b-versatile';
 
 // ── CORS ──────────────────────────────────────────────────────
-// Requests now originate from our own /embed/* pages (same origin),
-// so full cross-site CORS headers are no longer needed.
-// We expose a narrow preflight handler for edge tooling / CI checks
-// that might call the API directly.
-const SELF_ORIGIN = 'https://fawz1.netlify.app';
+// Dynamically mirrors the request origin so the API works from
+// both the production embed (fawz1.netlify.app) and local dev.
+function getChatCorsHeaders(request: NextRequest) {
+  const origin = request.headers.get('origin');
+  return {
+    'Access-Control-Allow-Origin': origin || '*',
+    'Access-Control-Allow-Methods': 'POST, GET, OPTIONS',
+    'Access-Control-Allow-Headers': 'Content-Type',
+    'Access-Control-Allow-Credentials': 'true',
+    'Access-Control-Max-Age': '86400',
+    'Vary': 'Origin',
+  };
+}
 
-const PREFLIGHT_HEADERS = {
-  'Access-Control-Allow-Origin': SELF_ORIGIN,
-  'Access-Control-Allow-Methods': 'POST, GET, OPTIONS',
-  'Access-Control-Allow-Headers': 'Content-Type',
-  'Access-Control-Max-Age': '86400',
-  'Vary': 'Origin',
-};
-
-export async function OPTIONS(_request: NextRequest) {
-  return new NextResponse(null, { status: 204, headers: PREFLIGHT_HEADERS });
+export async function OPTIONS(request: NextRequest) {
+  return new NextResponse(null, { status: 204, headers: getChatCorsHeaders(request) });
 }
 
 // ============================================================

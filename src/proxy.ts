@@ -1,10 +1,12 @@
 import { NextRequest, NextResponse } from 'next/server';
 
 export default async function proxy(request: NextRequest) {
+  const origin = request.headers.get('origin');
   const corsHeaders = {
-    'Access-Control-Allow-Origin': 'http://localhost:5173',
+    'Access-Control-Allow-Origin': origin || '*',
     'Access-Control-Allow-Methods': 'GET, POST, OPTIONS',
     'Access-Control-Allow-Headers': 'Content-Type, Authorization',
+    'Access-Control-Allow-Credentials': 'true',
   };
 
   // 1. Instantly return preflight checks cleanly
