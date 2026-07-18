@@ -40,6 +40,40 @@ export async function OPTIONS(req: Request) {
   });
 }
 
+async function generateEmbedding(text: string): Promise<number[] | null> {
+  const apiKey = process.env.OPENAI_API_KEY;
+  if (!apiKey) {
+    console.error('Embedding generation failed: OPENAI_API_KEY is not defined.');
+    return null;
+  }
+
+  try {
+    const res = await fetch('https://api.openai.com/v1/embeddings', {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        'Authorization': `Bearer ${apiKey}`,
+      },
+      body: JSON.stringify({
+        input: text,
+        model: 'text-embedding-3-small',
+      }),
+    });
+
+    if (!res.ok) {
+      const errorText = await res.text();
+      console.error(`OpenAI Embedding API returned status ${res.status}:`, errorText);
+      return null;
+    }
+
+    const data = await res.json();
+    return data.data?.[0]?.embedding || null;
+  } catch (err) {
+    console.error('Error calling OpenAI embedding API:', err);
+    return null;
+  }
+}
+
 export async function POST(req: Request) {
   const corsHeaders = getCorsHeaders(req);
 
@@ -54,11 +88,15 @@ export async function POST(req: Request) {
       );
     }
 
-    // Initialize Supabase server client using the modern @supabase/ssr package
+    // Initialize Supabase server client using service role key if available to bypass RLS
+    const supabaseKey = process.env.SUPABASE_SERVICE_ROLE_KEY || 
+                        process.env.NEXT_PUBLIC_SUPABASE_ANON_KEY || 
+                        process.env.NEXT_PUBLIC_SUPABASE_PUBLISHABLE_KEY!;
+    
     const cookieStore = await cookies();
     const supabase = createServerClient(
       process.env.NEXT_PUBLIC_SUPABASE_URL!,
-      process.env.NEXT_PUBLIC_SUPABASE_ANON_KEY || process.env.NEXT_PUBLIC_SUPABASE_PUBLISHABLE_KEY!,
+      supabaseKey,
       {
         cookies: {
           getAll() {
@@ -70,7 +108,7 @@ export async function POST(req: Request) {
                 cookieStore.set(name, value, options);
               });
             } catch {
-              // Ignore cookie setting errors if called from a route handler
+              // Ignore cookie setting errors
             }
           },
         },
@@ -111,7 +149,6 @@ export async function POST(req: Request) {
     } catch (fetchError) {
       const err = fetchError as Error;
       console.error('Scraping error:', err);
-      // Return explicit error message to the frontend dashboard
       return NextResponse.json(
         { error: `Sync failed: ${err.message || 'Could not access the website.'}` },
         { status: 422, headers: corsHeaders }
@@ -136,6 +173,20 @@ export async function POST(req: Request) {
       cleanedText = cleanedText.substring(0, MAX_LENGTH);
     }
 
+    // Generate the embedding for the cleaned text
+    let embedding: number[] | null = null;
+    if (process.env.OPENAI_API_KEY) {
+      embedding = await generateEmbedding(cleanedText);
+      if (!embedding) {
+        return NextResponse.json(
+          { error: 'Failed to generate embeddings for website content.' },
+          { status: 500, headers: corsHeaders }
+        );
+      }
+    } else {
+      console.warn('OPENAI_API_KEY is not defined. Skipping embedding generation.');
+    }
+
     // Ensure the user exists in public.users to prevent foreign key errors
     const { error: userUpsertError } = await supabase
       .from('users')
@@ -147,7 +198,7 @@ export async function POST(req: Request) {
     if (userUpsertError) {
       console.error('Failed to sync user into public.users:', userUpsertError);
       return NextResponse.json(
-        { error: 'Failed to create user record in public database.' },
+        { error: `Failed to create user record: ${userUpsertError.message}` },
         { status: 500, headers: corsHeaders }
       );
     }
@@ -163,9 +214,40 @@ export async function POST(req: Request) {
       }, { onConflict: 'id' });
 
     if (dbError) {
-      console.error('Database update error:', dbError);
+      console.error('Database bots update error:', dbError);
       return NextResponse.json(
-        { error: 'Failed to save scraped data to the database.' },
+        { error: `Failed to save bot config: ${dbError.message}` },
+        { status: 500, headers: corsHeaders }
+      );
+    }
+
+    // Insert or upsert into the 'website_data' table
+    try {
+      const insertPayload: any = {
+        bot_id: bot_id,
+        content: cleanedText,
+      };
+      if (embedding) {
+        insertPayload.embedding = embedding;
+      }
+
+      // Clear any old records for this bot in website_data first, then insert new one
+      await supabase.from('website_data').delete().eq('bot_id', bot_id);
+      const { error: insertError } = await supabase
+        .from('website_data')
+        .insert(insertPayload);
+
+      if (insertError) {
+        console.error('Supabase website_data insert failed:', insertError);
+        return NextResponse.json(
+          { error: `Database save failed: ${insertError.message}` },
+          { status: 500, headers: corsHeaders }
+        );
+      }
+    } catch (dbErr: any) {
+      console.error('Exception during database insert into website_data:', dbErr);
+      return NextResponse.json(
+        { error: `Database operation threw an exception: ${dbErr.message || dbErr}` },
         { status: 500, headers: corsHeaders }
       );
     }
@@ -178,10 +260,10 @@ export async function POST(req: Request) {
       { status: 200, headers: corsHeaders }
     );
 
-  } catch (err) {
+  } catch (err: any) {
     console.error('Unexpected error in /api/scrape:', err);
     return NextResponse.json(
-      { error: 'An unexpected error occurred during the data sync process.' },
+      { error: `An unexpected error occurred: ${err.message || err}` },
       { status: 500, headers: corsHeaders }
     );
   }
