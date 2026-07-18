@@ -1,13 +1,32 @@
-export const dynamic = 'force-static';
-
 import { NextResponse } from 'next/server';
-import { createClient } from '@/utils/supabase/server';
+import { createServerClient } from '@supabase/ssr';
+import { cookies } from 'next/headers';
 import * as cheerio from 'cheerio';
+
+export const dynamic = 'force-dynamic';
 
 function getCorsHeaders(req: Request) {
   const origin = req.headers.get('origin');
+  const allowedOrigins = [
+    'https://estateflow11.netlify.app',
+    'http://localhost:5173',
+    'http://localhost:3000',
+    'http://127.0.0.1:5173',
+    'http://127.0.0.1:3000'
+  ];
+
+  let allowedOrigin = 'https://estateflow11.netlify.app'; // fallback
+  if (origin) {
+    const isAllowed = allowedOrigins.includes(origin) ||
+      origin.startsWith('http://localhost:') ||
+      origin.startsWith('http://127.0.0.1:');
+    if (isAllowed) {
+      allowedOrigin = origin;
+    }
+  }
+
   return {
-    'Access-Control-Allow-Origin': origin || '*',
+    'Access-Control-Allow-Origin': allowedOrigin,
     'Access-Control-Allow-Methods': 'GET, POST, OPTIONS',
     'Access-Control-Allow-Headers': 'Content-Type, Authorization',
     'Access-Control-Allow-Credentials': 'true',
@@ -23,6 +42,7 @@ export async function OPTIONS(req: Request) {
 
 export async function POST(req: Request) {
   const corsHeaders = getCorsHeaders(req);
+
   try {
     const body = await req.json();
     const { website_url, bot_id } = body;
@@ -34,10 +54,30 @@ export async function POST(req: Request) {
       );
     }
 
-    // Initialize Supabase client for the current request
-    const supabase = await createClient();
+    // Initialize Supabase server client using the modern @supabase/ssr package
+    const cookieStore = await cookies();
+    const supabase = createServerClient(
+      process.env.NEXT_PUBLIC_SUPABASE_URL!,
+      process.env.NEXT_PUBLIC_SUPABASE_ANON_KEY || process.env.NEXT_PUBLIC_SUPABASE_PUBLISHABLE_KEY!,
+      {
+        cookies: {
+          getAll() {
+            return cookieStore.getAll();
+          },
+          setAll(cookiesToSet) {
+            try {
+              cookiesToSet.forEach(({ name, value, options }) => {
+                cookieStore.set(name, value, options);
+              });
+            } catch {
+              // Ignore cookie setting errors if called from a route handler
+            }
+          },
+        },
+      }
+    );
 
-    // Authenticate the business user session
+    // Authenticate the user session using getUser()
     const {
       data: { user },
       error: authError,
@@ -53,7 +93,7 @@ export async function POST(req: Request) {
     // 2. Crawler & Parser Implementation
     let htmlText = '';
     try {
-      // Use standard node-fetch (built into Next.js) to retrieve raw HTML
+      // Use standard fetch to retrieve raw HTML
       const response = await fetch(website_url, {
         headers: {
           'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/115.0.0.0 Safari/537.36',
@@ -71,7 +111,7 @@ export async function POST(req: Request) {
     } catch (fetchError) {
       const err = fetchError as Error;
       console.error('Scraping error:', err);
-      // 4. Error Resilience: Return explicit error message to the frontend dashboard
+      // Return explicit error message to the frontend dashboard
       return NextResponse.json(
         { error: `Sync failed: ${err.message || 'Could not access the website.'}` },
         { status: 422, headers: corsHeaders }
