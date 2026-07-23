@@ -105,6 +105,81 @@ function cleanupRateLimits() {
   }
 }
 
+// ── Generate OpenAI Embedding for Query ───────────────────────
+async function generateEmbedding(text: string): Promise<number[] | null> {
+  const apiKey = process.env.OPENAI_API_KEY;
+  if (!apiKey) return null;
+  try {
+    const res = await fetch('https://api.openai.com/v1/embeddings', {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        'Authorization': `Bearer ${apiKey}`,
+      },
+      body: JSON.stringify({
+        input: text,
+        model: 'text-embedding-3-small',
+      }),
+    });
+    if (!res.ok) return null;
+    const data = await res.json();
+    return data.data?.[0]?.embedding || null;
+  } catch {
+    return null;
+  }
+}
+
+// ── Strict Multi-Tenant Knowledge Context Retrieval ──────────────────────────
+async function fetchBotContext(supabase: any, botId: string, queryText: string): Promise<string> {
+  // CRITICAL MULTI-TENANT ISOLATION: If botId is missing or invalid, return empty context
+  if (!botId || typeof botId !== 'string' || botId.trim() === '') {
+    console.warn('Chat API: Missing or invalid bot_id. Returning empty context for data safety.');
+    return '';
+  }
+
+  let retrievedContext = '';
+
+  try {
+    // 1. Vector Search RPC call (match_documents) filtered strictly by filter_bot_id
+    if (process.env.OPENAI_API_KEY) {
+      try {
+        const queryEmbedding = await generateEmbedding(queryText);
+        if (queryEmbedding) {
+          const { data: matchedDocs, error: rpcError } = await supabase.rpc('match_documents', {
+            query_embedding: queryEmbedding,
+            match_threshold: 0.5,
+            match_count: 5,
+            filter_bot_id: botId, // Enforce WHERE bot_id = filter_bot_id in RPC
+          });
+
+          if (!rpcError && matchedDocs && matchedDocs.length > 0) {
+            retrievedContext = matchedDocs.map((doc: any) => doc.content).filter(Boolean).join('\n\n');
+          }
+        }
+      } catch (embErr) {
+        console.warn('Chat API: RPC vector search fallback to direct query:', embErr);
+      }
+    }
+
+    // 2. Direct query on website_data table strictly filtered by bot_id
+    if (!retrievedContext) {
+      const { data: chunks, error: dbError } = await supabase
+        .from('website_data')
+        .select('content')
+        .eq('bot_id', botId) // Strict multi-tenant isolation filter
+        .limit(5);
+
+      if (!dbError && chunks && chunks.length > 0) {
+        retrievedContext = chunks.map((c: any) => c.content).filter(Boolean).join('\n\n');
+      }
+    }
+  } catch (err) {
+    console.error('Chat API: Error fetching context for bot:', err);
+  }
+
+  return retrievedContext;
+}
+
 export async function POST(request: NextRequest) {
   cleanupRateLimits();
   const corsHeaders = getChatCorsHeaders(request);
@@ -181,19 +256,22 @@ export async function POST(request: NextRequest) {
       }
     }
 
-    // ── Build system instructions with website context ────────
+    // ── Build system instructions with strict bot_id multi-tenant context ────────
+    const retrievedRagContext = await fetchBotContext(supabase, bot_id, message_text);
+
     const hasValidWebsiteData =
       botData?.website_data &&
       (typeof botData.website_data === 'string'
         ? botData.website_data.trim().length > 0
         : Object.keys(botData.website_data).length > 0);
 
-    //   PASSES THE BUILD (Safe!)
-    const websiteContext = hasValidWebsiteData
-      ? JSON.stringify(botData?.website_data)
-      : 'No additional website context available.';
+    const directWebsiteContext = hasValidWebsiteData
+      ? typeof botData?.website_data === 'string' ? botData.website_data : JSON.stringify(botData?.website_data)
+      : '';
 
-    const systemPrompt = `${botData?.system_prompt || 'You are a helpful customer support assistant.'}\nContext from company website:\n${websiteContext}`;
+    const combinedContext = [retrievedRagContext, directWebsiteContext].filter(Boolean).join('\n\n') || 'No additional website context available.';
+
+    const systemPrompt = `${botData?.system_prompt || 'You are a helpful customer support assistant.'}\nContext from company knowledge base:\n${combinedContext}`;
 
     // ── STEP 2: Call Groq API ─────────────────────────────────
     const activeApiKey = botData?.groq_api_key || process.env.GROQ_API_KEY;
