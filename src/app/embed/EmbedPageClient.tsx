@@ -9,6 +9,15 @@ interface Message {
   text: string;
 }
 
+interface BotConfig {
+  name: string;
+  primary_color: string;
+  bubble_color: string;
+  logo_url?: string | null;
+  launcher_style: string;
+  remove_branding: boolean;
+}
+
 // ── Helpers ──────────────────────────────────────────────────────────────────
 function generateId(): string {
   if (typeof crypto !== 'undefined' && crypto.randomUUID) {
@@ -22,7 +31,7 @@ function generateId(): string {
 }
 
 export default function EmbedPageClient({ botId }: { botId: string }) {
-  // Resolve actual bot ID cleanly without triggering cross-origin errors (No window.parent checks)
+  // Resolve actual bot ID cleanly without triggering cross-origin errors
   let activeBotId = botId;
   if (typeof window !== 'undefined') {
     const urlParams = new URLSearchParams(window.location.search);
@@ -45,6 +54,15 @@ export default function EmbedPageClient({ botId }: { botId: string }) {
       }
     }
   }
+
+  const [config, setConfig] = useState<BotConfig>({
+    name: 'B.bot Assistant',
+    primary_color: '#6366f1',
+    bubble_color: '#f3f4f6',
+    logo_url: null,
+    launcher_style: 'chat-bubble',
+    remove_branding: false,
+  });
 
   const [sessionId] = useState<string>(() => {
     if (typeof window === 'undefined') return generateId();
@@ -78,6 +96,22 @@ export default function EmbedPageClient({ botId }: { botId: string }) {
   const inputRef = useRef<HTMLInputElement>(null);
   const abortControllerRef = useRef<AbortController | null>(null);
 
+  // Fetch bot design configuration on load
+  useEffect(() => {
+    if (!activeBotId || activeBotId === 'fallback') return;
+    fetch(`/api/bots/${activeBotId}/config`)
+      .then((res) => res.json())
+      .then((data) => {
+        if (data && !data.error) {
+          setConfig((prev) => ({
+            ...prev,
+            ...data,
+          }));
+        }
+      })
+      .catch((err) => console.warn('Failed to load bot config:', err));
+  }, [activeBotId]);
+
   // Auto-scroll to bottom when messages change
   useEffect(() => {
     messagesEndRef.current?.scrollIntoView({ behavior: 'smooth' });
@@ -95,7 +129,6 @@ export default function EmbedPageClient({ botId }: { botId: string }) {
     const next = !isOpen;
     setIsOpen(next);
 
-    // Safely verify iframe framing context using try/catch wrapper
     if (typeof window !== 'undefined') {
       try {
         if (window.parent && window.parent !== window) {
@@ -180,6 +213,9 @@ export default function EmbedPageClient({ botId }: { botId: string }) {
     if (e.key === 'Enter') sendMessage();
   };
 
+  const primaryColor = config.primary_color || '#6366f1';
+  const bubbleColor = config.bubble_color || '#f3f4f6';
+
   return (
     <>
       <style>{`
@@ -199,7 +235,7 @@ export default function EmbedPageClient({ botId }: { botId: string }) {
           right: 0;
           width: 60px;
           height: 60px;
-          background: linear-gradient(135deg, #6366f1, #a855f7);
+          background: ${primaryColor};
           border-radius: 50%;
           border: none;
           outline: none;
@@ -207,13 +243,13 @@ export default function EmbedPageClient({ botId }: { botId: string }) {
           display: flex;
           align-items: center;
           justify-content: center;
-          box-shadow: 0 10px 25px rgba(99,102,241,0.4);
+          box-shadow: 0 10px 25px ${primaryColor}66;
           transition: transform 0.3s cubic-bezier(0.175,0.885,0.32,1.275), box-shadow 0.3s ease;
           z-index: 10;
         }
         #bb-toggle:hover {
           transform: scale(1.05);
-          box-shadow: 0 15px 35px rgba(99,102,241,0.6);
+          box-shadow: 0 15px 35px ${primaryColor}99;
         }
         #bb-toggle svg {
           width: 28px;
@@ -240,7 +276,7 @@ export default function EmbedPageClient({ botId }: { botId: string }) {
         }
 
         #bb-header {
-          background: linear-gradient(135deg, #6366f1, #a855f7);
+          background: ${primaryColor};
           color: white;
           padding: 16px 20px;
           font-weight: 600;
@@ -248,86 +284,103 @@ export default function EmbedPageClient({ botId }: { botId: string }) {
           display: flex;
           align-items: center;
           gap: 10px;
-          flex-shrink: 0;
           box-shadow: 0 2px 10px rgba(0,0,0,0.1);
+          position: relative;
+          z-index: 2;
+        }
+        .bb-header-avatar {
+          width: 28px;
+          height: 28px;
+          border-radius: 50%;
+          object-fit: cover;
+          border: 1.5px solid rgba(255,255,255,0.8);
         }
         .bb-header-dot {
           width: 9px;
           height: 9px;
           background: #22c55e;
           border-radius: 50%;
-          box-shadow: 0 0 0 2px rgba(255,255,255,0.3);
-          flex-shrink: 0;
+          border: 2px solid rgba(255,255,255,0.8);
+          box-shadow: 0 0 0 1px rgba(0,0,0,0.1);
         }
-        .bb-header-title { flex: 1; }
+        .bb-header-title {
+          flex: 1;
+          white-space: nowrap;
+          overflow: hidden;
+          text-overflow: ellipsis;
+        }
+
         #bb-close-btn {
-          background: none;
+          background: rgba(255,255,255,0.15);
           border: none;
+          outline: none;
+          color: white;
+          width: 32px;
+          height: 32px;
+          border-radius: 50%;
           cursor: pointer;
-          color: rgba(255,255,255,0.8);
           display: flex;
           align-items: center;
           justify-content: center;
-          padding: 4px;
-          border-radius: 6px;
-          transition: background 0.2s, color 0.2s;
+          transition: background 0.2s ease, transform 0.2s ease;
         }
-        #bb-close-btn:hover { background: rgba(255,255,255,0.15); color: white; }
-        #bb-close-btn svg { width: 20px; height: 20px; fill: currentColor; }
+        #bb-close-btn:hover { background: rgba(255,255,255,0.3); transform: scale(1.05); }
+        #bb-close-btn svg { width: 18px; height: 18px; fill: white; }
 
         #bb-messages {
           flex: 1;
           padding: 20px;
           overflow-y: auto;
-          background: #f8fafc;
           display: flex;
           flex-direction: column;
-          gap: 14px;
+          gap: 12px;
+          background: #f8fafc;
           scroll-behavior: smooth;
         }
-        #bb-messages::-webkit-scrollbar { width: 5px; }
-        #bb-messages::-webkit-scrollbar-thumb { background: #cbd5e1; border-radius: 3px; }
 
         .bb-msg {
-          max-width: 85%;
-          padding: 11px 15px;
-          border-radius: 16px;
-          font-size: 0.93rem;
-          line-height: 1.55;
-          word-wrap: break-word;
-          animation: bb-fadein 0.2s ease both;
-        }
-        @keyframes bb-fadein {
-          from { opacity: 0; transform: translateY(6px); }
-          to   { opacity: 1; transform: translateY(0); }
+          max-width: 82%;
+          padding: 12px 16px;
+          border-radius: 18px;
+          font-size: 0.92rem;
+          line-height: 1.5;
+          word-break: break-word;
+          position: relative;
         }
         .bb-msg.user {
           align-self: flex-end;
-          background: #6366f1;
+          background: ${primaryColor};
           color: white;
           border-bottom-right-radius: 4px;
-          box-shadow: 0 2px 8px rgba(99,102,241,0.2);
+          box-shadow: 0 4px 12px ${primaryColor}33;
+          animation: bb-fadein 0.2s ease both;
         }
         .bb-msg.bot {
           align-self: flex-start;
-          background: white;
-          color: #334155;
-          border: 1px solid #e2e8f0;
+          background: ${bubbleColor};
+          color: #1e293b;
           border-bottom-left-radius: 4px;
-          box-shadow: 0 2px 8px rgba(0,0,0,0.03);
+          border: 1px solid rgba(0,0,0,0.05);
+          box-shadow: 0 2px 6px rgba(0,0,0,0.03);
+          animation: bb-fadein 0.2s ease both;
+        }
+
+        .bb-branding {
+          text-align: center;
+          font-size: 0.72rem;
+          color: #94a3b8;
+          padding: 4px 0;
         }
 
         .bb-typing {
+          align-self: flex-start;
+          background: ${bubbleColor};
+          padding: 12px 16px;
+          border-radius: 18px;
+          border-bottom-left-radius: 4px;
           display: flex;
           gap: 5px;
           align-items: center;
-          padding: 13px 17px;
-          background: white;
-          border: 1px solid #e2e8f0;
-          border-radius: 16px;
-          border-bottom-left-radius: 4px;
-          align-self: flex-start;
-          box-shadow: 0 2px 8px rgba(0,0,0,0.03);
           animation: bb-fadein 0.2s ease both;
         }
         .bb-dot {
@@ -339,44 +392,47 @@ export default function EmbedPageClient({ botId }: { botId: string }) {
         }
         .bb-dot:nth-child(1) { animation-delay: -0.32s; }
         .bb-dot:nth-child(2) { animation-delay: -0.16s; }
+
         @keyframes bb-bounce {
           0%, 80%, 100% { transform: scale(0); }
-          40%            { transform: scale(1); }
+          40% { transform: scale(1); }
+        }
+        @keyframes bb-fadein {
+          from { opacity: 0; transform: translateY(6px); }
+          to { opacity: 1; transform: translateY(0); }
         }
 
         #bb-input-tray {
-          padding: 14px 22px 14px 14px;
-          background: white;
-          border-top: 1px solid #f1f5f9;
+          padding: 14px 16px;
+          background: #fff;
+          border-top: 1px solid #e2e8f0;
           display: flex;
           gap: 10px;
           align-items: center;
-          flex-shrink: 0;
-          position: relative;
-          z-index: 10;
-          pointer-events: auto;
         }
+
         #bb-input {
           flex: 1;
-          border: 1px solid #e2e8f0;
-          padding: 11px 15px;
+          padding: 11px 16px;
+          border: 1.5px solid #e2e8f0;
           border-radius: 24px;
           outline: none;
-          font-size: 0.93rem;
-          transition: border-color 0.25s ease, box-shadow 0.25s ease;
-          background: #f8fafc;
-          font-family: inherit;
+          font-size: 0.92rem;
           color: #0f172a;
+          background: #f8fafc;
+          transition: border-color 0.2s ease, background 0.2s ease, box-shadow 0.2s ease;
         }
         #bb-input:focus {
-          border-color: #6366f1;
-          background: white;
-          box-shadow: 0 0 0 3px rgba(99,102,241,0.1);
+          border-color: ${primaryColor};
+          background: #fff;
+          box-shadow: 0 0 0 3px ${primaryColor}22;
         }
+
         #bb-send {
-          background: #6366f1;
+          background: ${primaryColor};
           color: white;
           border: none;
+          outline: none;
           width: 42px;
           height: 42px;
           border-radius: 50%;
@@ -385,34 +441,43 @@ export default function EmbedPageClient({ botId }: { botId: string }) {
           align-items: center;
           cursor: pointer;
           transition: transform 0.2s ease, background 0.2s ease, box-shadow 0.2s ease;
-          box-shadow: 0 2px 8px rgba(99,102,241,0.3);
+          box-shadow: 0 2px 8px ${primaryColor}44;
           flex-shrink: 0;
-          position: relative;
-          z-index: 11;
-          pointer-events: auto;
         }
-        #bb-send:hover { transform: scale(1.05); background: #4f46e5; }
-        #bb-send:active { transform: scale(0.95); }
+        #bb-send:hover { transform: scale(1.05); }
         #bb-send:disabled { background: #cbd5e1; cursor: not-allowed; transform: none; box-shadow: none; }
         #bb-send svg { width: 18px; height: 18px; fill: currentColor; margin-left: 2px; }
       `}</style>
 
       {!isOpen && (
-        <button
-          id="bb-toggle"
-          aria-label="Open chat"
-          onClick={handleToggle}
-        >
-          <svg viewBox="0 0 24 24" aria-hidden="true">
-            <path d="M20 2H4c-1.1 0-1.99.9-1.99 2L2 22l4-4h14c1.1 0 2-.9 2-2V4c0-1.1-.9-2-2-2zM6 9h12v2H6V9zm8 5H6v-2h8v2zm4-6H6V6h12v2z" />
-          </svg>
+        <button id="bb-toggle" aria-label="Open chat" onClick={handleToggle}>
+          {config.launcher_style === 'sparkles' ? (
+            <svg viewBox="0 0 24 24" fill="none" stroke="white" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round">
+              <path d="m12 3-1.912 5.813a2 2 0 0 1-1.275 1.275L3 12l5.813 1.912a2 2 0 0 1 1.275 1.275L12 21l1.912-5.813a2 2 0 0 1 1.275-1.275L21 12l-5.813-1.912a2 2 0 0 1-1.275-1.275L12 3Z" />
+            </svg>
+          ) : config.launcher_style === 'bot-head' ? (
+            <svg viewBox="0 0 24 24" fill="none" stroke="white" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round">
+              <rect width="18" height="12" x="3" y="6" rx="2" />
+              <circle cx="9" cy="12" r="1" />
+              <circle cx="15" cy="12" r="1" />
+              <path d="M12 2v4" />
+            </svg>
+          ) : (
+            <svg viewBox="0 0 24 24" aria-hidden="true">
+              <path d="M20 2H4c-1.1 0-1.99.9-1.99 2L2 22l4-4h14c1.1 0 2-.9 2-2V4c0-1.1-.9-2-2-2zM6 9h12v2H6V9zm8 5H6v-2h8v2zm4-6H6V6h12v2z" />
+            </svg>
+          )}
         </button>
       )}
 
       <div id="bb-chat" className={isOpen ? 'open' : ''} role="dialog" aria-label="B.bot chat window">
         <div id="bb-header">
-          <div className="bb-header-dot" aria-hidden="true" />
-          <div className="bb-header-title">B.bot</div>
+          {config.logo_url ? (
+            <img src={config.logo_url} alt="Logo" className="bb-header-avatar" />
+          ) : (
+            <div className="bb-header-dot" aria-hidden="true" />
+          )}
+          <div className="bb-header-title">{config.name || 'B.bot'}</div>
           <button id="bb-close-btn" aria-label="Close chat" onClick={handleToggle}>
             <svg viewBox="0 0 24 24" aria-hidden="true">
               <path d="M19 6.41L17.59 5 12 10.59 6.41 5 5 6.41 10.59 12 5 17.59 6.41 19 12 13.41 17.59 19 19 17.59 13.41 12z" />
@@ -435,6 +500,10 @@ export default function EmbedPageClient({ botId }: { botId: string }) {
           )}
           <div ref={messagesEndRef} />
         </div>
+
+        {!config.remove_branding && (
+          <div className="bb-branding">⚡ Powered by B.bot</div>
+        )}
 
         <div id="bb-input-tray">
           <input

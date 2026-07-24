@@ -1,6 +1,6 @@
 "use client";
 
-import { useState, useEffect } from "react";
+import { useState, useEffect, useCallback } from "react";
 import { useRouter } from "next/navigation";
 import { createClient } from "@/utils/supabase/client";
 import type { User as SupabaseUser } from "@supabase/supabase-js";
@@ -26,100 +26,144 @@ import {
   MessageSquareText, 
   Activity, 
   Database,
-  LogOut
+  LogOut,
+  Palette,
+  Trash2,
+  AlertTriangle,
+  ChevronDown,
+  Sparkles,
+  Sliders,
+  ShieldAlert,
+  Mail,
+  Zap
 } from "lucide-react";
 
-// Types
-type Tab = "overview" | "factory" | "logs" | "settings" | "account";
+// Navigation Tabs
+type Tab = "overview" | "factory" | "design" | "logs" | "settings" | "account";
 
-interface BotData {
+interface BotRecord {
   id: string;
-  url: string;
-  date: string;
-  status: "Synced" | "Syncing..." | "Configuring" | "Active";
+  name: string;
+  website_url: string;
+  website_data?: string;
+  system_prompt?: string;
+  ai_model?: string;
+  temperature?: number;
+  confidence_threshold?: number;
+  fallback_response?: string;
+  primary_color?: string;
+  bubble_color?: string;
+  logo_url?: string;
+  launcher_style?: string;
+  remove_branding?: boolean;
+  created_at: string;
 }
 
-interface Message {
-  id: string;
-  sender: "visitor" | "assistant";
-  text: string;
-  time: string;
+interface AnalyticsData {
+  totalConversations: number;
+  totalMessages: number;
+  handoffCount: number;
+  avgMessagesPerSession: number;
+  volumeOverTime: { date: string; count: number }[];
 }
 
-interface Session {
+interface LogMessage {
+  id: string;
+  sender: "user" | "bot";
+  message_text: string;
+  created_at: string;
+}
+
+interface LogSession {
   id: string;
   visitor: string;
-  time: string;
-  messages: Message[];
+  status: string;
+  priority: boolean;
+  user_email?: string | null;
+  last_message_at: string;
+  created_at: string;
+  messages: LogMessage[];
 }
 
 export default function Dashboard() {
   const router = useRouter();
   const supabaseRef = useState(() => createClient())[0];
 
-  // User details state
+  // Auth & Profile state
   const [user, setUser] = useState<SupabaseUser | null>(null);
+  const [userPlan, setUserPlan] = useState<string>("pro");
   const [loading, setLoading] = useState(true);
   const [fullName, setFullName] = useState("");
   const [dob, setDob] = useState("");
   const [updatingProfile, setUpdatingProfile] = useState(false);
   const [profileMessage, setProfileMessage] = useState<{ type: "success" | "error"; text: string } | null>(null);
 
-  // Global Layout/Navigation State
+  // Layout & Active Bot State
   const [activeTab, setActiveTab] = useState<Tab>("overview");
   const [mobileMenuOpen, setMobileMenuOpen] = useState(false);
+  const [bots, setBots] = useState<BotRecord[]>([]);
+  const [currentBotId, setCurrentBotId] = useState<string>("");
+  const [currentBot, setCurrentBot] = useState<BotRecord | null>(null);
 
-  // Assistant Factory State
-  const [targetUrl, setTargetUrl] = useState("");
-  const [bots, setBots] = useState<BotData[]>([
-    { id: "bot_1a2b3c", url: "https://example.com/docs", date: "Oct 24, 2026", status: "Synced" },
-    { id: "bot_9x8y7z", url: "https://shop.example.com", date: "Oct 23, 2026", status: "Syncing..." },
-    { id: "bot_4f5g6h", url: "https://example.com/blog", date: "Oct 20, 2026", status: "Synced" },
-  ]);
+  // New Bot Modal State
+  const [showCreateModal, setShowCreateModal] = useState(false);
+  const [newBotName, setNewBotName] = useState("");
+  const [newBotUrl, setNewBotUrl] = useState("");
+  const [creatingBot, setCreatingBot] = useState(false);
+  const [createBotError, setCreateBotError] = useState("");
 
-  // Interaction Logs State
-  const [selectedSessionId, setSelectedSessionId] = useState("sess_1");
-  const [chatSessions] = useState<Session[]>([
-    {
-      id: "sess_1",
-      visitor: "Visitor 8492",
-      time: "10 mins ago",
-      messages: [
-        { id: "m1", sender: "visitor", text: "Hello! I was wondering if you offer enterprise plans?", time: "10:42 AM" },
-        { id: "m2", sender: "assistant", text: "Hello! Yes, we absolutely offer enterprise plans tailored to your specific needs. Our enterprise tier includes dedicated support, custom integrations, and volume pricing.", time: "10:42 AM" },
-        { id: "m3", sender: "visitor", text: "Yes please, that would be great.", time: "10:43 AM" },
-        { id: "m4", sender: "assistant", text: "Perfect! I have notified our sales team. Could you please provide your best contact email?", time: "10:43 AM" }
-      ]
-    },
-    {
-      id: "sess_2",
-      visitor: "Visitor 8491",
-      time: "1 hour ago",
-      messages: [
-        { id: "m5", sender: "visitor", text: "Does the widget support custom colors?", time: "9:15 AM" },
-        { id: "m6", sender: "assistant", text: "Yes, you can fully customize the widget theme, position, and brand color directly from your Deployment Settings page.", time: "9:16 AM" }
-      ]
-    },
-    {
-      id: "sess_3",
-      visitor: "Visitor 8490",
-      time: "3 hours ago",
-      messages: [
-        { id: "m7", sender: "visitor", text: "How long does data synchronization take?", time: "7:30 AM" },
-        { id: "m8", sender: "assistant", text: "Syncing depends on the website size, but typically takes between 2 to 5 minutes to scrape and index your knowledge base.", time: "7:31 AM" }
-      ]
-    }
-  ]);
+  // Factory Settings Form State (Module 2)
+  const [factoryForm, setFactoryForm] = useState({
+    name: "",
+    system_prompt: "You are a helpful AI customer support assistant.",
+    ai_model: "gpt-4o-mini",
+    temperature: 0.7,
+    confidence_threshold: 0.5,
+    fallback_response: "I'm sorry, I don't have that information.",
+  });
+  const [savingFactory, setSavingFactory] = useState(false);
+  const [factorySaveMessage, setFactorySaveMessage] = useState<{ type: "success" | "error"; text: string } | null>(null);
 
-  // Deployment Settings State
-  const [copied, setCopied] = useState(false);
-  const [brandColor, setBrandColor] = useState("indigo");
-  const [removeBranding, setRemoveBranding] = useState(true);
+  // Delete Confirmation Modal State
+  const [showDeleteModal, setShowDeleteModal] = useState(false);
+  const [deleteConfirmInput, setDeleteConfirmInput] = useState("");
+  const [deletingBot, setDeletingBot] = useState(false);
 
+  // Design Tab State (Module 3)
+  const [designForm, setDesignForm] = useState({
+    primary_color: "#6366f1",
+    bubble_color: "#f3f4f6",
+    logo_url: "",
+    launcher_style: "chat-bubble",
+    remove_branding: false,
+  });
+  const [savingDesign, setSavingDesign] = useState(false);
+  const [designSaveMessage, setDesignSaveMessage] = useState<{ type: "success" | "error"; text: string } | null>(null);
+
+  // Dashboard Analytics State (Module 1)
+  const [analytics, setAnalytics] = useState<AnalyticsData>({
+    totalConversations: 0,
+    totalMessages: 0,
+    handoffCount: 0,
+    avgMessagesPerSession: 0,
+    volumeOverTime: [],
+  });
+  const [loadingAnalytics, setLoadingAnalytics] = useState(false);
+
+  // Interaction Logs State (Module 4)
+  const [chatSessions, setChatSessions] = useState<LogSession[]>([]);
+  const [selectedSessionId, setSelectedSessionId] = useState<string>("");
+  const [loadingLogs, setLoadingLogs] = useState(false);
+  const [logSearchQuery, setLogSearchQuery] = useState("");
+
+  // Deployment code state
+  const [copiedCode, setCopiedCode] = useState(false);
+
+  // 1. Initial Load & Auth Check
   useEffect(() => {
     let isMounted = true;
 
-    async function checkUser() {
+    async function loadInitialData() {
       try {
         const { data: { user } } = await supabaseRef.auth.getUser();
         if (!isMounted) return;
@@ -128,69 +172,269 @@ export default function Dashboard() {
           router.push("/login");
           return;
         }
+
         setUser(user);
         setFullName(user.user_metadata?.full_name || "");
         setDob(user.user_metadata?.date_of_birth || "");
 
-        // Fetch actual bots for this user from database
-        const { data: dbBots, error: botsError } = await supabaseRef
-          .from("bots")
-          .select("*")
-          .order("created_at", { ascending: false });
+        // Fetch user bots
+        const res = await fetch("/api/bots");
+        const data = await res.json();
 
         if (!isMounted) return;
 
-        if (!botsError && dbBots) {
-          const mappedBots: BotData[] = dbBots.map((b: { id: string; website_url: string; created_at: string }) => ({
-            id: b.id,
-            url: b.website_url,
-            date: new Date(b.created_at).toLocaleDateString("en-US", {
-              month: "short",
-              day: "numeric",
-              year: "numeric",
-            }),
-            status: "Active",
-          }));
-          setBots(mappedBots);
+        if (responseOk(data)) {
+          const userBots: BotRecord[] = data.bots || [];
+          setBots(userBots);
+          setUserPlan(data.userPlan || "pro");
+
+          if (userBots.length > 0) {
+            const firstBot = userBots[0];
+            setCurrentBotId(firstBot.id);
+            setCurrentBot(firstBot);
+          }
         }
       } catch (err) {
-        console.error("Error loading user or bots:", err);
+        console.error("Initialization error:", err);
       } finally {
         if (isMounted) setLoading(false);
       }
     }
-    checkUser();
+
+    loadInitialData();
 
     return () => {
       isMounted = false;
     };
   }, [router, supabaseRef]);
 
-  const handleLogout = async () => {
-    await supabaseRef.auth.signOut();
-    router.push("/login");
+  // Helper check
+  function responseOk(data: any) {
+    return data && !data.error;
+  }
+
+  // 2. Fetch Active Bot details when currentBotId changes
+  const loadBotDetails = useCallback(async (botId: string) => {
+    if (!botId) return;
+    try {
+      const res = await fetch(`/api/bots/${botId}`);
+      const data = await res.json();
+      if (responseOk(data) && data.bot) {
+        const b = data.bot;
+        setCurrentBot(b);
+        setFactoryForm({
+          name: b.name || "",
+          system_prompt: b.system_prompt || "You are a helpful AI customer support assistant.",
+          ai_model: b.ai_model || "gpt-4o-mini",
+          temperature: typeof b.temperature === "number" ? b.temperature : 0.7,
+          confidence_threshold: typeof b.confidence_threshold === "number" ? b.confidence_threshold : 0.5,
+          fallback_response: b.fallback_response || "I'm sorry, I don't have that information.",
+        });
+
+        setDesignForm({
+          primary_color: b.primary_color || "#6366f1",
+          bubble_color: b.bubble_color || "#f3f4f6",
+          logo_url: b.logo_url || "",
+          launcher_style: b.launcher_style || "chat-bubble",
+          remove_branding: Boolean(b.remove_branding),
+        });
+      }
+    } catch (err) {
+      console.error("Error loading bot details:", err);
+    }
+  }, []);
+
+  // 3. Fetch Analytics for currentBotId
+  const loadAnalytics = useCallback(async (botId: string) => {
+    if (!botId) return;
+    setLoadingAnalytics(true);
+    try {
+      const res = await fetch(`/api/bots/${botId}/analytics`);
+      const data = await res.json();
+      if (responseOk(data) && data.analytics) {
+        setAnalytics(data.analytics);
+      }
+    } catch (err) {
+      console.error("Error fetching analytics:", err);
+    } finally {
+      setLoadingAnalytics(false);
+    }
+  }, []);
+
+  // 4. Fetch Logs for currentBotId
+  const loadLogs = useCallback(async (botId: string) => {
+    if (!botId) return;
+    setLoadingLogs(true);
+    try {
+      const res = await fetch(`/api/bots/${botId}/logs`);
+      const data = await res.json();
+      if (responseOk(data) && data.sessions) {
+        setChatSessions(data.sessions);
+        if (data.sessions.length > 0) {
+          setSelectedSessionId(data.sessions[0].id);
+        } else {
+          setSelectedSessionId("");
+        }
+      }
+    } catch (err) {
+      console.error("Error fetching logs:", err);
+    } finally {
+      setLoadingLogs(false);
+    }
+  }, []);
+
+  // Trigger loads when active bot changes
+  useEffect(() => {
+    if (currentBotId) {
+      loadBotDetails(currentBotId);
+      loadAnalytics(currentBotId);
+      loadLogs(currentBotId);
+    }
+  }, [currentBotId, loadBotDetails, loadAnalytics, loadLogs]);
+
+  // ── Handlers ─────────────────────────────────────────────────────────────
+
+  // Create Bot
+  const handleCreateBot = async (e: React.FormEvent) => {
+    e.preventDefault();
+    setCreatingBot(true);
+    setCreateBotError("");
+
+    try {
+      const res = await fetch("/api/bots", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ name: newBotName, website_url: newBotUrl }),
+      });
+      const data = await res.json();
+
+      if (!res.ok || data.error) {
+        setCreateBotError(data.error || "Failed to create bot.");
+        return;
+      }
+
+      const created = data.bot;
+      setBots((prev) => [created, ...prev]);
+      setCurrentBotId(created.id);
+      setCurrentBot(created);
+      setShowCreateModal(false);
+      setNewBotName("");
+      setNewBotUrl("");
+    } catch (err: unknown) {
+      const msg = err instanceof Error ? err.message : "Error creating bot";
+      setCreateBotError(msg);
+    } finally {
+      setCreatingBot(false);
+    }
   };
 
+  // Save Factory Settings (Module 2)
+  const handleSaveFactory = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!currentBotId) return;
+    setSavingFactory(true);
+    setFactorySaveMessage(null);
+
+    try {
+      const res = await fetch(`/api/bots/${currentBotId}`, {
+        method: "PATCH",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify(factoryForm),
+      });
+      const data = await res.json();
+
+      if (!res.ok || data.error) {
+        setFactorySaveMessage({ type: "error", text: data.error || "Failed to save settings." });
+      } else {
+        setFactorySaveMessage({ type: "success", text: "Assistant settings updated successfully!" });
+        setCurrentBot(data.bot);
+        setBots((prev) => prev.map((b) => (b.id === currentBotId ? { ...b, ...data.bot } : b)));
+      }
+    } catch (err: unknown) {
+      const msg = err instanceof Error ? err.message : "Save failed";
+      setFactorySaveMessage({ type: "error", text: msg });
+    } finally {
+      setSavingFactory(false);
+    }
+  };
+
+  // Delete Assistant (Module 2 double-confirmation)
+  const handleDeleteBot = async () => {
+    if (!currentBotId || !currentBot) return;
+    setDeletingBot(true);
+
+    try {
+      const res = await fetch(`/api/bots/${currentBotId}`, {
+        method: "DELETE",
+      });
+      const data = await res.json();
+
+      if (!res.ok || data.error) {
+        alert(data.error || "Failed to delete bot");
+        return;
+      }
+
+      // Remove from state
+      const remaining = bots.filter((b) => b.id !== currentBotId);
+      setBots(remaining);
+      setShowDeleteModal(false);
+      setDeleteConfirmInput("");
+
+      if (remaining.length > 0) {
+        setCurrentBotId(remaining[0].id);
+        setCurrentBot(remaining[0]);
+      } else {
+        setCurrentBotId("");
+        setCurrentBot(null);
+      }
+    } catch (err) {
+      console.error("Failed to delete bot:", err);
+    } finally {
+      setDeletingBot(false);
+    }
+  };
+
+  // Save Design Settings (Module 3)
+  const handleSaveDesign = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!currentBotId) return;
+    setSavingDesign(true);
+    setDesignSaveMessage(null);
+
+    try {
+      const res = await fetch(`/api/bots/${currentBotId}`, {
+        method: "PATCH",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify(designForm),
+      });
+      const data = await res.json();
+
+      if (!res.ok || data.error) {
+        setDesignSaveMessage({ type: "error", text: data.error || "Failed to save design." });
+      } else {
+        setDesignSaveMessage({ type: "success", text: "Widget design saved! Live widget updated." });
+        setCurrentBot(data.bot);
+      }
+    } catch (err: unknown) {
+      const msg = err instanceof Error ? err.message : "Save failed";
+      setDesignSaveMessage({ type: "error", text: msg });
+    } finally {
+      setSavingDesign(false);
+    }
+  };
+
+  // Update User Profile
   const handleUpdateProfile = async (e: React.FormEvent) => {
     e.preventDefault();
     setUpdatingProfile(true);
     setProfileMessage(null);
     try {
       const { error } = await supabaseRef.auth.updateUser({
-        data: {
-          full_name: fullName,
-          date_of_birth: dob,
-        }
+        data: { full_name: fullName, date_of_birth: dob }
       });
       if (error) throw error;
       setProfileMessage({ type: "success", text: "Profile updated successfully!" });
-      
-      // Update local state
-      const { data: { user: updatedUser } } = await supabaseRef.auth.getUser();
-      if (updatedUser) {
-        setUser(updatedUser);
-      }
-    } catch (err) {
+    } catch (err: unknown) {
       const error = err as Error;
       setProfileMessage({ type: "error", text: error.message || "Failed to update profile." });
     } finally {
@@ -198,68 +442,29 @@ export default function Dashboard() {
     }
   };
 
-  // Handlers
-  const handleSyncDataSource = async (e: React.FormEvent) => {
-    e.preventDefault();
-    if (!targetUrl.trim()) return;
-
-    console.log("Triggered Sync Data Source for URL:", targetUrl);
-    
-    // Simulate adding a bot dynamically and set initial state to Configuring
-    const newBotId = crypto.randomUUID();
-    const newBot: BotData = {
-      id: newBotId,
-      url: targetUrl,
-      date: new Date().toLocaleDateString("en-US", { month: "short", day: "numeric", year: "numeric" }),
-      status: "Configuring"
-    };
-
-    setBots([newBot, ...bots]);
-    setTargetUrl("");
-
-    try {
-      // Make actual API call to backend
-      const response = await fetch('/api/scrape', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ website_url: newBot.url, bot_id: newBot.id })
-      });
-      const data = await response.json();
-
-      if (response.ok && data.success) {
-        // Toggle the UI state from "Configuring" to "Synced" (or Active)
-        setBots(currentBots => currentBots.map(b => b.id === newBot.id ? { ...b, status: "Active" } : b));
-      } else {
-        console.error("Failed to sync website:", data.error);
-        setBots(currentBots => currentBots.map(b => b.id === newBot.id ? { ...b, status: "Syncing..." } : b));
-      }
-    } catch (err) {
-      console.error("Network error while syncing data source:", err);
-      setBots(currentBots => currentBots.map(b => b.id === newBot.id ? { ...b, status: "Syncing..." } : b));
-    }
+  // Logout
+  const handleLogout = async () => {
+    await supabaseRef.auth.signOut();
+    router.push("/login");
   };
 
-  const handleCopyCode = () => {
-    const embedCode = `<script>
-  window.B_BOT_CONFIG = {
-    clientId: "b_bot_1a2b3c4d",
-    theme: "light",
-    position: "bottom-right"
-  };
-</script>
-<script src="https://cdn.b.bot/widget/v1.js" async defer></script>`;
+  // Filter sessions in Interaction Logs
+  const filteredSessions = chatSessions.filter((s) => {
+    if (!logSearchQuery.trim()) return true;
+    const q = logSearchQuery.toLowerCase();
+    return (
+      s.visitor.toLowerCase().includes(q) ||
+      (s.user_email && s.user_email.toLowerCase().includes(q)) ||
+      s.messages.some((m) => m.message_text.toLowerCase().includes(q))
+    );
+  });
 
-    navigator.clipboard.writeText(embedCode);
-    setCopied(true);
-    console.log("Copied embed script snippet to clipboard.");
-    setTimeout(() => setCopied(false), 2000);
-  };
-
-  const currentSession = chatSessions.find(s => s.id === selectedSessionId) || chatSessions[0];
+  const selectedLogSession = chatSessions.find((s) => s.id === selectedSessionId) || chatSessions[0];
 
   const navigation = [
     { id: "overview" as Tab, name: "Overview", icon: LayoutDashboard },
     { id: "factory" as Tab, name: "Assistant Factory", icon: Bot },
+    { id: "design" as Tab, name: "Design Assistant", icon: Palette },
     { id: "logs" as Tab, name: "Interaction Logs", icon: MessageSquare },
     { id: "settings" as Tab, name: "Deployment Settings", icon: Settings },
     { id: "account" as Tab, name: "Account Settings", icon: User },
@@ -270,42 +475,76 @@ export default function Dashboard() {
       <div className="min-h-screen bg-gray-950 flex flex-col items-center justify-center p-4">
         <div className="flex flex-col items-center space-y-4">
           <div className="w-12 h-12 border-4 border-indigo-500 border-t-transparent rounded-full animate-spin" />
-          <p className="text-gray-400 text-sm animate-pulse">Loading B.bot...</p>
+          <p className="text-gray-400 text-sm animate-pulse">Loading B.bot Dashboard...</p>
         </div>
       </div>
     );
   }
 
+  const isProPlan = userPlan === "pro";
+
   return (
     <div className="flex h-screen overflow-hidden bg-gray-50 dark:bg-[#0a0a0a] text-gray-900 dark:text-gray-100">
       
-      {/* 1. Desktop Sidebar */}
+      {/* ── Sidebar ── */}
       <aside className="hidden md:flex flex-col w-64 bg-white dark:bg-[#111] border-r border-gray-200 dark:border-gray-800 h-full flex-shrink-0">
-        <div className="p-6 flex items-center space-x-3">
-          <div className="w-8 h-8 rounded-lg bg-indigo-600 flex items-center justify-center">
-            <Bot className="w-5 h-5 text-white" />
+        <div className="p-5 flex items-center justify-between border-b border-gray-100 dark:border-gray-800">
+          <div className="flex items-center space-x-3">
+            <div className="w-9 h-9 rounded-xl bg-gradient-to-tr from-indigo-600 to-purple-600 flex items-center justify-center shadow-md shadow-indigo-500/20">
+              <Bot className="w-5 h-5 text-white" />
+            </div>
+            <div>
+              <span className="text-lg font-bold text-gray-900 dark:text-white leading-none block">B.bot</span>
+              <span className="text-[10px] uppercase tracking-wider font-semibold text-indigo-600 dark:text-indigo-400">
+                {isProPlan ? "PRO PLAN" : "FREE PLAN"}
+              </span>
+            </div>
           </div>
-          <span className="text-xl font-bold text-gray-900 dark:text-white">B.bot</span>
+        </div>
+
+        {/* Dynamic Bot Selector Dropdown (Module 1) */}
+        <div className="p-4 border-b border-gray-100 dark:border-gray-800/80">
+          <label className="block text-xs font-semibold uppercase text-gray-400 mb-2">Active Assistant</label>
+          <div className="relative">
+            <select
+              value={currentBotId}
+              onChange={(e) => {
+                if (e.target.value === "NEW_BOT") {
+                  setShowCreateModal(true);
+                } else {
+                  setCurrentBotId(e.target.value);
+                }
+              }}
+              className="w-full appearance-none bg-gray-50 dark:bg-gray-900/80 border border-gray-200 dark:border-gray-700 text-gray-900 dark:text-white text-sm rounded-xl px-3 py-2.5 pr-8 focus:outline-none focus:ring-2 focus:ring-indigo-500 cursor-pointer font-medium"
+            >
+              {bots.map((b) => (
+                <option key={b.id} value={b.id}>
+                  {b.name || `Assistant ${b.id.slice(0, 6)}`}
+                </option>
+              ))}
+              <option value="NEW_BOT" className="text-indigo-600 font-semibold">
+                + Create New Bot (Max {isProPlan ? 2 : 1})
+              </option>
+            </select>
+            <ChevronDown className="w-4 h-4 text-gray-400 absolute right-3 top-3 pointer-events-none" />
+          </div>
         </div>
         
-        <nav className="flex-1 px-4 space-y-1 overflow-y-auto">
+        <nav className="flex-1 px-4 py-4 space-y-1.5 overflow-y-auto">
           {navigation.map((item) => {
             const isActive = activeTab === item.id;
             const Icon = item.icon;
             return (
               <button
                 key={item.id}
-                onClick={() => {
-                  setActiveTab(item.id);
-                  console.log(`Switched to tab: ${item.name}`);
-                }}
-                className={`w-full flex items-center space-x-3 px-3 py-2.5 rounded-lg transition-all duration-200 group font-medium ${
+                onClick={() => setActiveTab(item.id)}
+                className={`w-full flex items-center space-x-3 px-3.5 py-2.5 rounded-xl transition-all duration-150 font-medium text-sm ${
                   isActive
-                    ? "bg-indigo-50 dark:bg-indigo-500/10 text-indigo-600 dark:text-indigo-400"
+                    ? "bg-indigo-50 dark:bg-indigo-500/10 text-indigo-600 dark:text-indigo-400 font-semibold"
                     : "text-gray-600 dark:text-gray-400 hover:bg-gray-100 dark:hover:bg-gray-800/50 hover:text-gray-900 dark:hover:text-white"
                 }`}
               >
-                <Icon className={`w-5 h-5 ${isActive ? "text-indigo-600 dark:text-indigo-400" : "text-gray-400 group-hover:text-gray-500 dark:group-hover:text-gray-300"}`} />
+                <Icon className={`w-4 h-4 ${isActive ? "text-indigo-600 dark:text-indigo-400" : "text-gray-400"}`} />
                 <span>{item.name}</span>
               </button>
             );
@@ -313,9 +552,9 @@ export default function Dashboard() {
         </nav>
         
         <div className="p-4 border-t border-gray-200 dark:border-gray-800">
-          <div className="flex items-center justify-between px-3 py-2">
+          <div className="flex items-center justify-between px-2 py-1.5">
             <div className="flex items-center space-x-3 min-w-0">
-              <div className="w-8 h-8 rounded-full bg-gradient-to-tr from-indigo-500 to-purple-500 flex items-center justify-center text-white font-medium text-sm flex-shrink-0">
+              <div className="w-8 h-8 rounded-full bg-indigo-600 flex items-center justify-center text-white font-medium text-xs flex-shrink-0">
                 {(user?.user_metadata?.full_name || user?.email || "U").substring(0, 2).toUpperCase()}
               </div>
               <div className="flex flex-col min-w-0">
@@ -338,89 +577,42 @@ export default function Dashboard() {
         </div>
       </aside>
 
-      {/* 2. Mobile Drawer Navigation */}
+      {/* Mobile Drawer */}
       {mobileMenuOpen && (
         <div className="fixed inset-0 z-50 md:hidden flex">
-          {/* Overlay */}
-          <div 
-            className="fixed inset-0 bg-black/55 backdrop-blur-sm"
-            onClick={() => setMobileMenuOpen(false)}
-          ></div>
-
-          {/* Drawer Panel */}
-          <div className="relative flex-1 flex flex-col max-w-xs w-full bg-white dark:bg-[#111] border-r border-gray-200 dark:border-gray-800 h-full p-6 animate-in slide-in-from-left duration-200">
-            <div className="flex items-center justify-between mb-8">
-              <div className="flex items-center space-x-3">
-                <div className="w-8 h-8 rounded-lg bg-indigo-600 flex items-center justify-center">
-                  <Bot className="w-5 h-5 text-white" />
-                </div>
-                <span className="text-xl font-bold text-gray-900 dark:text-white">B.bot</span>
-              </div>
-              <button 
-                onClick={() => setMobileMenuOpen(false)}
-                className="p-1 rounded-lg hover:bg-gray-100 dark:hover:bg-gray-800 text-gray-500 hover:text-gray-800 dark:hover:text-white"
-              >
-                <X className="w-6 h-6" />
+          <div className="fixed inset-0 bg-black/60 backdrop-blur-sm" onClick={() => setMobileMenuOpen(false)}></div>
+          <div className="relative flex-1 flex flex-col max-w-xs w-full bg-white dark:bg-[#111] border-r border-gray-800 p-6">
+            <div className="flex items-center justify-between mb-6">
+              <span className="text-xl font-bold text-gray-900 dark:text-white">B.bot</span>
+              <button onClick={() => setMobileMenuOpen(false)}>
+                <X className="w-6 h-6 text-gray-400" />
               </button>
             </div>
-
-            <nav className="flex-1 space-y-1">
-              {navigation.map((item) => {
-                const isActive = activeTab === item.id;
-                const Icon = item.icon;
-                return (
-                  <button
-                    key={item.id}
-                    onClick={() => {
-                      setActiveTab(item.id);
-                      setMobileMenuOpen(false);
-                      console.log(`Switched to tab: ${item.name} via mobile menu`);
-                    }}
-                    className={`w-full flex items-center space-x-3 px-3 py-2.5 rounded-lg transition-all duration-200 font-medium ${
-                      isActive
-                        ? "bg-indigo-50 dark:bg-indigo-500/10 text-indigo-600 dark:text-indigo-400"
-                        : "text-gray-600 dark:text-gray-400 hover:bg-gray-100 dark:hover:bg-gray-800/50 hover:text-gray-900 dark:hover:text-white"
-                    }`}
-                  >
-                    <Icon className={`w-5 h-5 ${isActive ? "text-indigo-600 dark:text-indigo-400" : "text-gray-400"}`} />
-                    <span>{item.name}</span>
-                  </button>
-                );
-              })}
-            </nav>
-
-            <div className="border-t border-gray-200 dark:border-gray-800 pt-4">
-              <div className="flex items-center justify-between px-3 py-2">
-                <div className="flex items-center space-x-3 min-w-0">
-                  <div className="w-8 h-8 rounded-full bg-gradient-to-tr from-indigo-500 to-purple-500 flex items-center justify-center text-white font-medium text-sm flex-shrink-0">
-                    {(user?.user_metadata?.full_name || user?.email || "U").substring(0, 2).toUpperCase()}
-                  </div>
-                  <div className="flex flex-col min-w-0">
-                    <span className="text-sm font-medium text-gray-900 dark:text-white truncate">
-                      {user?.user_metadata?.full_name || "User"}
-                    </span>
-                    <span className="text-xs text-gray-500 dark:text-gray-400 truncate">
-                      {user?.email}
-                    </span>
-                  </div>
-                </div>
+            <nav className="flex-1 space-y-2">
+              {navigation.map((item) => (
                 <button
-                  onClick={handleLogout}
-                  className="p-1.5 rounded-lg hover:bg-gray-100 dark:hover:bg-gray-800 text-gray-500 hover:text-rose-500 transition-colors"
-                  title="Sign Out"
+                  key={item.id}
+                  onClick={() => {
+                    setActiveTab(item.id);
+                    setMobileMenuOpen(false);
+                  }}
+                  className={`w-full flex items-center space-x-3 px-4 py-3 rounded-xl text-left font-medium ${
+                    activeTab === item.id ? "bg-indigo-600 text-white" : "text-gray-400"
+                  }`}
                 >
-                  <LogOut className="w-4 h-4" />
+                  <item.icon className="w-5 h-5" />
+                  <span>{item.name}</span>
                 </button>
-              </div>
-            </div>
+              ))}
+            </nav>
           </div>
         </div>
       )}
 
-      {/* 3. Main Application Panel */}
+      {/* Main Workspace Panel */}
       <div className="flex-1 flex flex-col min-w-0 overflow-hidden">
         
-        {/* Top Navbar (Mobile Only Header) */}
+        {/* Mobile Navbar Header */}
         <header className="flex md:hidden items-center justify-between px-6 py-4 bg-white dark:bg-[#111] border-b border-gray-200 dark:border-gray-800 flex-shrink-0">
           <div className="flex items-center space-x-3">
             <div className="w-8 h-8 rounded-lg bg-indigo-600 flex items-center justify-center">
@@ -428,512 +620,858 @@ export default function Dashboard() {
             </div>
             <span className="text-lg font-bold text-gray-900 dark:text-white">B.bot</span>
           </div>
-          <button 
-            onClick={() => setMobileMenuOpen(true)}
-            className="p-1 rounded-lg hover:bg-gray-100 dark:hover:bg-gray-800 text-gray-600 dark:text-gray-300"
-          >
-            <Menu className="w-6 h-6" />
+          <button onClick={() => setMobileMenuOpen(true)}>
+            <Menu className="w-6 h-6 text-gray-400" />
           </button>
         </header>
 
-        {/* Tab Views */}
         <div className="flex-1 overflow-y-auto">
+          
+          {/* ================================================================= */}
+          {/* MODULE 1: DASHBOARD ANALYTICS & MULTI-BOT SELECTOR               */}
+          {/* ================================================================= */}
           {activeTab === "overview" && (
-            <div className="p-6 md:p-8">
-              <header className="mb-8">
-                <h1 className="text-2xl font-bold text-gray-900 dark:text-white">Overview</h1>
-                <p className="text-gray-500 dark:text-gray-400 mt-1">Monitor your assistant usage and performance metrics.</p>
+            <div className="p-6 md:p-8 max-w-7xl mx-auto space-y-8">
+              <header className="flex flex-col md:flex-row md:items-center justify-between gap-4">
+                <div>
+                  <h1 className="text-2xl font-bold text-gray-900 dark:text-white flex items-center gap-3">
+                    Dashboard Overview
+                    {currentBot && (
+                      <span className="text-xs px-3 py-1 rounded-full bg-indigo-500/10 text-indigo-500 font-semibold border border-indigo-500/20">
+                        {currentBot.name}
+                      </span>
+                    )}
+                  </h1>
+                  <p className="text-gray-500 dark:text-gray-400 mt-1 text-sm">
+                    Live analytics derived directly from Supabase chat logs & sessions.
+                  </p>
+                </div>
+                <button
+                  onClick={() => currentBotId && loadAnalytics(currentBotId)}
+                  className="inline-flex items-center px-4 py-2 rounded-xl text-sm font-medium border border-gray-200 dark:border-gray-700 bg-white dark:bg-[#111] hover:bg-gray-50 dark:hover:bg-gray-800 transition-colors shadow-sm cursor-pointer"
+                >
+                  <RefreshCw className={`w-4 h-4 mr-2 ${loadingAnalytics ? "animate-spin text-indigo-500" : "text-gray-400"}`} />
+                  Refresh Live Data
+                </button>
               </header>
 
-              <div className="grid grid-cols-1 md:grid-cols-3 gap-6">
-                {[
-                  { name: "Total Visitor Conversations", value: "14,239", change: "+12.5%", trend: "up", icon: MessageSquareText },
-                  { name: "Active Assistant Deployments", value: bots.length.toString(), change: "+2", trend: "up", icon: Activity },
-                  { name: "Data Credits Consumed", value: "84.2%", change: "-2.4%", trend: "down", icon: Database }
-                ].map((stat) => (
-                  <div key={stat.name} className="bg-white dark:bg-[#111] p-6 rounded-2xl border border-gray-100 dark:border-gray-800 shadow-sm hover:shadow-md transition-shadow duration-200">
-                    <div className="flex items-center justify-between mb-4">
-                      <div className="w-12 h-12 rounded-xl bg-indigo-50 dark:bg-indigo-500/10 flex items-center justify-center">
-                        <stat.icon className="w-6 h-6 text-indigo-600 dark:text-indigo-400" />
-                      </div>
-                      <div className={`flex items-center space-x-1 text-sm font-medium ${
-                        stat.trend === "up" ? "text-emerald-600 dark:text-emerald-400" : "text-rose-600 dark:text-rose-400"
-                      }`}>
-                        <span>{stat.change}</span>
-                        <TrendingUp className={`w-4 h-4 ${stat.trend === "down" ? "rotate-180" : ""}`} />
-                      </div>
+              {/* Stat Cards */}
+              <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-5">
+                <div className="bg-white dark:bg-[#111] p-6 rounded-2xl border border-gray-100 dark:border-gray-800/80 shadow-sm">
+                  <div className="flex items-center justify-between mb-4">
+                    <div className="w-12 h-12 rounded-xl bg-indigo-500/10 flex items-center justify-center">
+                      <MessageSquareText className="w-6 h-6 text-indigo-500" />
                     </div>
-                    <h3 className="text-gray-500 dark:text-gray-400 text-sm font-medium">{stat.name}</h3>
-                    <div className="mt-2 text-3xl font-bold text-gray-900 dark:text-white">{stat.value}</div>
+                    <span className="text-xs font-semibold text-emerald-500 bg-emerald-500/10 px-2 py-1 rounded-full">Live</span>
                   </div>
-                ))}
-              </div>
-              
-              {/* Conversation Volume Chart */}
-              <div className="mt-8 bg-white dark:bg-[#111] p-6 rounded-2xl border border-gray-100 dark:border-gray-800 shadow-sm">
-                <div className="flex items-center justify-between mb-6">
-                  <h2 className="text-lg font-semibold text-gray-900 dark:text-white">Conversation Volume</h2>
-                  <select className="bg-gray-50 dark:bg-gray-900 border border-gray-200 dark:border-gray-700 text-sm rounded-lg px-3 py-2 text-gray-700 dark:text-gray-300 outline-none focus:ring-2 focus:ring-indigo-500">
-                    <option>Last 7 days</option>
-                    <option>Last 30 days</option>
-                    <option>All time</option>
-                  </select>
+                  <h3 className="text-gray-500 dark:text-gray-400 text-xs font-semibold uppercase tracking-wider">Total Conversations</h3>
+                  <div className="mt-2 text-3xl font-bold text-gray-900 dark:text-white">
+                    {analytics.totalConversations}
+                  </div>
                 </div>
-                <div className="h-64 flex items-end space-x-2 w-full">
-                  {[40, 60, 45, 80, 55, 90, 75].map((height, i) => (
-                    <div key={i} className="flex-1 bg-indigo-100 dark:bg-indigo-900/30 rounded-t-md relative group">
-                      <div 
-                        className="absolute bottom-0 w-full bg-indigo-500 dark:bg-indigo-500 rounded-t-md transition-all duration-500 group-hover:bg-indigo-400" 
-                        style={{ height: `${height}%` }}
-                      ></div>
+
+                <div className="bg-white dark:bg-[#111] p-6 rounded-2xl border border-gray-100 dark:border-gray-800/80 shadow-sm">
+                  <div className="flex items-center justify-between mb-4">
+                    <div className="w-12 h-12 rounded-xl bg-purple-500/10 flex items-center justify-center">
+                      <Activity className="w-6 h-6 text-purple-500" />
                     </div>
-                  ))}
+                    <span className="text-xs font-semibold text-emerald-500 bg-emerald-500/10 px-2 py-1 rounded-full">Live</span>
+                  </div>
+                  <h3 className="text-gray-500 dark:text-gray-400 text-xs font-semibold uppercase tracking-wider">Total Messages</h3>
+                  <div className="mt-2 text-3xl font-bold text-gray-900 dark:text-white">
+                    {analytics.totalMessages}
+                  </div>
                 </div>
-                <div className="flex justify-between mt-4 text-xs text-gray-500 dark:text-gray-400">
-                  <span>Mon</span>
-                  <span>Tue</span>
-                  <span>Wed</span>
-                  <span>Thu</span>
-                  <span>Fri</span>
-                  <span>Sat</span>
-                  <span>Sun</span>
+
+                <div className="bg-white dark:bg-[#111] p-6 rounded-2xl border border-gray-100 dark:border-gray-800/80 shadow-sm">
+                  <div className="flex items-center justify-between mb-4">
+                    <div className="w-12 h-12 rounded-xl bg-rose-500/10 flex items-center justify-center">
+                      <ShieldAlert className="w-6 h-6 text-rose-500" />
+                    </div>
+                    <span className="text-xs font-semibold text-rose-500 bg-rose-500/10 px-2 py-1 rounded-full">Priority</span>
+                  </div>
+                  <h3 className="text-gray-500 dark:text-gray-400 text-xs font-semibold uppercase tracking-wider">Human Handoffs</h3>
+                  <div className="mt-2 text-3xl font-bold text-rose-600 dark:text-rose-400">
+                    {analytics.handoffCount}
+                  </div>
                 </div>
+
+                <div className="bg-white dark:bg-[#111] p-6 rounded-2xl border border-gray-100 dark:border-gray-800/80 shadow-sm">
+                  <div className="flex items-center justify-between mb-4">
+                    <div className="w-12 h-12 rounded-xl bg-emerald-500/10 flex items-center justify-center">
+                      <TrendingUp className="w-6 h-6 text-emerald-500" />
+                    </div>
+                  </div>
+                  <h3 className="text-gray-500 dark:text-gray-400 text-xs font-semibold uppercase tracking-wider">Avg Messages / Session</h3>
+                  <div className="mt-2 text-3xl font-bold text-gray-900 dark:text-white">
+                    {analytics.avgMessagesPerSession}
+                  </div>
+                </div>
+              </div>
+
+              {/* Message Volume Over Time Chart */}
+              <div className="bg-white dark:bg-[#111] p-6 rounded-2xl border border-gray-100 dark:border-gray-800/80 shadow-sm">
+                <div className="flex items-center justify-between mb-6">
+                  <div>
+                    <h2 className="text-lg font-semibold text-gray-900 dark:text-white">Message Volume Over Time</h2>
+                    <p className="text-xs text-gray-500 dark:text-gray-400">Activity trends for active bot</p>
+                  </div>
+                </div>
+                {analytics.volumeOverTime.length === 0 ? (
+                  <div className="h-48 flex items-center justify-center text-gray-400 text-sm">
+                    No chat activity recorded yet. Deploy your assistant widget to begin tracking volume!
+                  </div>
+                ) : (
+                  <div>
+                    <div className="h-56 flex items-end space-x-3 w-full">
+                      {analytics.volumeOverTime.map((item, idx) => {
+                        const maxCount = Math.max(...analytics.volumeOverTime.map((v) => v.count), 1);
+                        const pct = Math.max(Math.round((item.count / maxCount) * 100), 8);
+                        return (
+                          <div key={idx} className="flex-1 flex flex-col items-center group">
+                            <div className="w-full bg-indigo-500/10 rounded-t-xl relative h-full flex items-end">
+                              <div
+                                className="w-full bg-indigo-600 dark:bg-indigo-500 rounded-t-xl transition-all duration-300 group-hover:bg-indigo-400"
+                                style={{ height: `${pct}%` }}
+                              />
+                            </div>
+                            <span className="text-[11px] font-medium text-gray-500 mt-2 truncate w-full text-center">
+                              {item.date}
+                            </span>
+                            <span className="text-[10px] text-gray-400 font-semibold">{item.count}</span>
+                          </div>
+                        );
+                      })}
+                    </div>
+                  </div>
+                )}
               </div>
             </div>
           )}
 
+          {/* ================================================================= */}
+          {/* MODULE 2: ASSISTANT CONFIGURATION TAB (Factory Settings)         */}
+          {/* ================================================================= */}
           {activeTab === "factory" && (
-            <div className="p-6 md:p-8">
-              <header className="mb-8">
-                <h1 className="text-2xl font-bold text-gray-900 dark:text-white">Assistant Factory</h1>
-                <p className="text-gray-500 dark:text-gray-400 mt-1">Create and manage your AI assistants by syncing website data.</p>
+            <div className="p-6 md:p-8 max-w-5xl mx-auto space-y-8">
+              <header className="flex flex-col md:flex-row md:items-center justify-between gap-4">
+                <div>
+                  <h1 className="text-2xl font-bold text-gray-900 dark:text-white">Assistant Configuration</h1>
+                  <p className="text-gray-500 dark:text-gray-400 mt-1 text-sm">
+                    Fine-tune AI model parameters, custom instructions, and safety fallbacks.
+                  </p>
+                </div>
+                <button
+                  onClick={() => setShowDeleteModal(true)}
+                  className="inline-flex items-center px-4 py-2.5 rounded-xl text-sm font-semibold text-rose-600 dark:text-rose-400 bg-rose-500/10 border border-rose-500/20 hover:bg-rose-500/20 transition-colors cursor-pointer"
+                >
+                  <Trash2 className="w-4 h-4 mr-2" />
+                  Delete Assistant
+                </button>
               </header>
 
-              {/* Sync Card */}
-              <div className="bg-white dark:bg-[#111] p-6 rounded-2xl border border-gray-100 dark:border-gray-800 shadow-sm mb-8">
-                <h2 className="text-lg font-semibold text-gray-900 dark:text-white mb-4">New Assistant</h2>
-                <form onSubmit={handleSyncDataSource} className="flex flex-col sm:flex-row gap-4">
-                  <div className="relative flex-1">
-                    <div className="absolute inset-y-0 left-0 pl-3 flex items-center pointer-events-none">
-                      <Link2 className="h-5 w-5 text-gray-400" />
-                    </div>
+              {factorySaveMessage && (
+                <div className={`p-4 rounded-xl text-sm text-center font-medium ${
+                  factorySaveMessage.type === "success" 
+                    ? "bg-emerald-500/10 border border-emerald-500/30 text-emerald-400" 
+                    : "bg-rose-500/10 border border-rose-500/30 text-rose-400"
+                }`}>
+                  {factorySaveMessage.text}
+                </div>
+              )}
+
+              <form onSubmit={handleSaveFactory} className="bg-white dark:bg-[#111] p-6 md:p-8 rounded-2xl border border-gray-100 dark:border-gray-800/80 shadow-sm space-y-6">
+                
+                {/* Bot Name & Target URL */}
+                <div className="grid grid-cols-1 md:grid-cols-2 gap-6">
+                  <div>
+                    <label className="block text-sm font-semibold text-gray-700 dark:text-gray-300 mb-2">
+                      Assistant Name
+                    </label>
                     <input
-                      type="url"
+                      type="text"
                       required
-                      value={targetUrl}
-                      onChange={(e) => setTargetUrl(e.target.value)}
-                      className="block w-full pl-10 pr-3 py-2.5 border border-gray-200 dark:border-gray-700 rounded-lg leading-5 bg-gray-50 dark:bg-gray-900 text-gray-900 dark:text-white placeholder-gray-500 focus:outline-none focus:ring-2 focus:ring-indigo-500 focus:border-indigo-500 transition-colors"
-                      placeholder="Target Website URL (e.g., https://yourwebsite.com)"
+                      value={factoryForm.name}
+                      onChange={(e) => setFactoryForm({ ...factoryForm, name: e.target.value })}
+                      className="w-full px-4 py-2.5 rounded-xl border border-gray-200 dark:border-gray-700 bg-gray-50 dark:bg-gray-900 text-gray-900 dark:text-white text-sm focus:ring-2 focus:ring-indigo-500 focus:outline-none"
                     />
                   </div>
-                  <button 
-                    type="submit"
-                    className="inline-flex items-center justify-center px-6 py-2.5 border border-transparent text-sm font-medium rounded-lg shadow-sm text-white bg-indigo-600 hover:bg-indigo-700 focus:outline-none focus:ring-2 focus:ring-offset-2 focus:ring-indigo-500 transition-colors cursor-pointer"
-                  >
-                    <Plus className="h-4 w-4 mr-2" />
-                    Sync Data Source
-                  </button>
-                </form>
-              </div>
+                  <div>
+                    <label className="block text-sm font-semibold text-gray-700 dark:text-gray-300 mb-2">
+                      Target Website Knowledge Source
+                    </label>
+                    <input
+                      type="text"
+                      disabled
+                      value={currentBot?.website_url || ""}
+                      className="w-full px-4 py-2.5 rounded-xl border border-gray-200 dark:border-gray-700 bg-gray-100 dark:bg-gray-800/50 text-gray-500 text-sm cursor-not-allowed"
+                    />
+                  </div>
+                </div>
 
-              {/* Bots Table */}
-              <div className="bg-white dark:bg-[#111] rounded-2xl border border-gray-100 dark:border-gray-800 shadow-sm overflow-hidden">
-                <div className="px-6 py-5 border-b border-gray-100 dark:border-gray-800 flex justify-between items-center">
-                  <h2 className="text-lg font-semibold text-gray-900 dark:text-white">Active Deployments</h2>
-                  <span className="bg-indigo-50 dark:bg-indigo-500/10 text-indigo-600 dark:text-indigo-400 text-xs font-semibold px-2.5 py-0.5 rounded-full">
-                    {bots.length} Total
-                  </span>
+                {/* Custom System Prompt */}
+                <div>
+                  <label className="block text-sm font-semibold text-gray-700 dark:text-gray-300 mb-2">
+                    Custom System Prompt (Instructions)
+                  </label>
+                  <textarea
+                    rows={4}
+                    value={factoryForm.system_prompt}
+                    onChange={(e) => setFactoryForm({ ...factoryForm, system_prompt: e.target.value })}
+                    placeholder="e.g., You are a friendly customer service assistant for ACME Corp..."
+                    className="w-full px-4 py-3 rounded-xl border border-gray-200 dark:border-gray-700 bg-gray-50 dark:bg-gray-900 text-gray-900 dark:text-white text-sm focus:ring-2 focus:ring-indigo-500 focus:outline-none leading-relaxed"
+                  />
                 </div>
-                <div className="overflow-x-auto">
-                  <table className="min-w-full divide-y divide-gray-200 dark:divide-gray-800">
-                    <thead className="bg-gray-50 dark:bg-gray-900/50">
-                      <tr>
-                        <th scope="col" className="px-6 py-3 text-left text-xs font-medium text-gray-500 dark:text-gray-400 uppercase tracking-wider">Bot Details</th>
-                        <th scope="col" className="px-6 py-3 text-left text-xs font-medium text-gray-500 dark:text-gray-400 uppercase tracking-wider">Target URL</th>
-                        <th scope="col" className="px-6 py-3 text-left text-xs font-medium text-gray-500 dark:text-gray-400 uppercase tracking-wider">Created</th>
-                        <th scope="col" className="px-6 py-3 text-left text-xs font-medium text-gray-500 dark:text-gray-400 uppercase tracking-wider">Status</th>
-                        <th scope="col" className="relative px-6 py-3"><span className="sr-only">Actions</span></th>
-                      </tr>
-                    </thead>
-                    <tbody className="bg-white dark:bg-[#111] divide-y divide-gray-200 dark:divide-gray-800">
-                      {bots.map((bot) => (
-                        <tr key={bot.id} className="hover:bg-gray-50 dark:hover:bg-gray-900/50 transition-colors">
-                          <td className="px-6 py-4 whitespace-nowrap">
-                            <div className="flex items-center">
-                              <div className="flex-shrink-0 h-10 w-10 bg-indigo-50 dark:bg-indigo-500/10 rounded-lg flex items-center justify-center">
-                                <Bot className="h-5 w-5 text-indigo-600 dark:text-indigo-400" />
-                              </div>
-                              <div className="ml-4">
-                                <div className="text-sm font-medium text-gray-900 dark:text-white">
-                                  Assistant {bot.id.split('_')[1]}
-                                </div>
-                                <div className="text-sm text-gray-500 dark:text-gray-400">{bot.id}</div>
-                              </div>
-                            </div>
-                          </td>
-                          <td className="px-6 py-4 whitespace-nowrap">
-                            <div className="text-sm text-gray-900 dark:text-gray-300">{bot.url}</div>
-                          </td>
-                          <td className="px-6 py-4 whitespace-nowrap">
-                            <div className="text-sm text-gray-500 dark:text-gray-400">{bot.date}</div>
-                          </td>
-                          <td className="px-6 py-4 whitespace-nowrap">
-                            {(bot.status === "Synced" || bot.status === "Active") ? (
-                              <span className="inline-flex items-center px-2.5 py-0.5 rounded-full text-xs font-medium bg-emerald-50 text-emerald-700 dark:bg-emerald-500/10 dark:text-emerald-400 border border-emerald-200 dark:border-emerald-500/20">
-                                <CheckCircle2 className="w-3.5 h-3.5 mr-1" />
-                                {bot.status}
-                              </span>
-                            ) : (
-                              <span className="inline-flex items-center px-2.5 py-0.5 rounded-full text-xs font-medium bg-blue-50 text-blue-700 dark:bg-blue-500/10 dark:text-blue-400 border border-blue-200 dark:border-blue-500/20">
-                                <RefreshCw className="w-3.5 h-3.5 mr-1 animate-spin" />
-                                {bot.status}
-                              </span>
-                            )}
-                          </td>
-                          <td className="px-6 py-4 whitespace-nowrap text-right text-sm font-medium">
-                            <button 
-                              onClick={() => console.log("Configuring bot:", bot.id)}
-                              className="text-indigo-600 dark:text-indigo-400 hover:text-indigo-900 dark:hover:text-indigo-300 cursor-pointer"
-                            >
-                              Configure
-                            </button>
-                          </td>
-                        </tr>
-                      ))}
-                    </tbody>
-                  </table>
+
+                {/* AI Model Selection & Temperature Slider */}
+                <div className="grid grid-cols-1 md:grid-cols-2 gap-6 pt-2">
+                  <div>
+                    <label className="block text-sm font-semibold text-gray-700 dark:text-gray-300 mb-2">
+                      AI Model Selection
+                    </label>
+                    <select
+                      value={factoryForm.ai_model}
+                      onChange={(e) => setFactoryForm({ ...factoryForm, ai_model: e.target.value })}
+                      className="w-full px-4 py-2.5 rounded-xl border border-gray-200 dark:border-gray-700 bg-gray-50 dark:bg-gray-900 text-gray-900 dark:text-white text-sm focus:ring-2 focus:ring-indigo-500 focus:outline-none"
+                    >
+                      <option value="gpt-4o">GPT-4o (High Performance)</option>
+                      <option value="gpt-4o-mini">GPT-4o-mini (Fast & Efficient)</option>
+                    </select>
+                  </div>
+
+                  <div>
+                    <div className="flex justify-between items-center mb-2">
+                      <label className="text-sm font-semibold text-gray-700 dark:text-gray-300">
+                        Temperature (Creativity): <span className="text-indigo-500">{factoryForm.temperature}</span>
+                      </label>
+                      <span className="text-xs text-gray-400">0.0 (Precise) to 1.0 (Creative)</span>
+                    </div>
+                    <input
+                      type="range"
+                      min="0.0"
+                      max="1.0"
+                      step="0.05"
+                      value={factoryForm.temperature}
+                      onChange={(e) => setFactoryForm({ ...factoryForm, temperature: parseFloat(e.target.value) })}
+                      className="w-full accent-indigo-600 cursor-pointer h-2 bg-gray-200 dark:bg-gray-700 rounded-lg"
+                    />
+                  </div>
                 </div>
-              </div>
+
+                {/* Confidence Threshold & Custom Fallback */}
+                <div className="grid grid-cols-1 md:grid-cols-2 gap-6 pt-2">
+                  <div>
+                    <div className="flex justify-between items-center mb-2">
+                      <label className="text-sm font-semibold text-gray-700 dark:text-gray-300">
+                        Confidence Threshold: <span className="text-indigo-500">{factoryForm.confidence_threshold}</span>
+                      </label>
+                    </div>
+                    <input
+                      type="range"
+                      min="0.1"
+                      max="0.9"
+                      step="0.05"
+                      value={factoryForm.confidence_threshold}
+                      onChange={(e) => setFactoryForm({ ...factoryForm, confidence_threshold: parseFloat(e.target.value) })}
+                      className="w-full accent-indigo-600 cursor-pointer h-2 bg-gray-200 dark:bg-gray-700 rounded-lg"
+                    />
+                  </div>
+
+                  <div>
+                    <label className="block text-sm font-semibold text-gray-700 dark:text-gray-300 mb-2">
+                      Custom Fallback Response
+                    </label>
+                    <input
+                      type="text"
+                      value={factoryForm.fallback_response}
+                      onChange={(e) => setFactoryForm({ ...factoryForm, fallback_response: e.target.value })}
+                      placeholder="I'm sorry, I don't have that information."
+                      className="w-full px-4 py-2.5 rounded-xl border border-gray-200 dark:border-gray-700 bg-gray-50 dark:bg-gray-900 text-gray-900 dark:text-white text-sm focus:ring-2 focus:ring-indigo-500 focus:outline-none"
+                    />
+                  </div>
+                </div>
+
+                <div className="pt-4 flex justify-end">
+                  <button
+                    type="submit"
+                    disabled={savingFactory}
+                    className="inline-flex items-center justify-center px-6 py-3 rounded-xl font-semibold text-sm text-white bg-indigo-600 hover:bg-indigo-700 focus:ring-2 focus:ring-indigo-500 transition-colors shadow-md shadow-indigo-500/20 disabled:opacity-50 cursor-pointer"
+                  >
+                    {savingFactory ? (
+                      <>
+                        <RefreshCw className="w-4 h-4 mr-2 animate-spin" />
+                        Saving Configuration...
+                      </>
+                    ) : (
+                      "Save Assistant Factory Settings"
+                    )}
+                  </button>
+                </div>
+              </form>
             </div>
           )}
 
-          {activeTab === "logs" && (
-            <div className="flex flex-col h-[calc(100vh-65px)] md:h-screen overflow-hidden">
-              <header className="px-6 md:px-8 py-6 border-b border-gray-200 dark:border-gray-800 flex-shrink-0 bg-white dark:bg-[#0a0a0a]">
-                <h1 className="text-2xl font-bold text-gray-900 dark:text-white">Interaction Logs</h1>
-                <p className="text-gray-500 dark:text-gray-400 mt-1">Review live and historical conversations.</p>
+          {/* ================================================================= */}
+          {/* MODULE 3: DEDICATED DESIGN TAB                                   */}
+          {/* ================================================================= */}
+          {activeTab === "design" && (
+            <div className="p-6 md:p-8 max-w-7xl mx-auto space-y-8">
+              <header>
+                <h1 className="text-2xl font-bold text-gray-900 dark:text-white">Design Assistant Widget</h1>
+                <p className="text-gray-500 dark:text-gray-400 mt-1 text-sm">
+                  Customize theme colors, avatars, and launcher styles with a real-time live preview.
+                </p>
               </header>
 
-              <div className="flex-1 flex overflow-hidden">
-                {/* Sessions list */}
-                <div className="w-full md:w-1/3 min-w-[300px] border-r border-gray-200 dark:border-gray-800 flex flex-col bg-white dark:bg-[#0a0a0a]">
-                  <div className="p-4 border-b border-gray-200 dark:border-gray-800">
-                    <div className="relative">
-                      <div className="absolute inset-y-0 left-0 pl-3 flex items-center pointer-events-none">
-                        <Search className="h-4 w-4 text-gray-400" />
-                      </div>
+              {designSaveMessage && (
+                <div className={`p-4 rounded-xl text-sm text-center font-medium ${
+                  designSaveMessage.type === "success" 
+                    ? "bg-emerald-500/10 border border-emerald-500/30 text-emerald-400" 
+                    : "bg-rose-500/10 border border-rose-500/30 text-rose-400"
+                }`}>
+                  {designSaveMessage.text}
+                </div>
+              )}
+
+              <div className="grid grid-cols-1 lg:grid-cols-12 gap-8 items-start">
+                
+                {/* Configuration Panel */}
+                <form onSubmit={handleSaveDesign} className="lg:col-span-7 bg-white dark:bg-[#111] p-6 md:p-8 rounded-2xl border border-gray-100 dark:border-gray-800/80 shadow-sm space-y-6">
+                  
+                  {/* Primary Color Picker */}
+                  <div>
+                    <label className="block text-sm font-semibold text-gray-700 dark:text-gray-300 mb-2">
+                      Primary Theme Color (HEX)
+                    </label>
+                    <div className="flex items-center gap-3">
+                      <input
+                        type="color"
+                        value={designForm.primary_color}
+                        onChange={(e) => setDesignForm({ ...designForm, primary_color: e.target.value })}
+                        className="w-12 h-12 rounded-xl border-none cursor-pointer bg-transparent"
+                      />
                       <input
                         type="text"
-                        className="block w-full pl-10 pr-3 py-2 border border-gray-200 dark:border-gray-700 rounded-lg leading-5 bg-gray-50 dark:bg-gray-900 text-gray-900 dark:text-white placeholder-gray-500 focus:outline-none focus:ring-2 focus:ring-indigo-500 focus:border-indigo-500 text-sm transition-colors"
-                        placeholder="Search sessions..."
+                        value={designForm.primary_color}
+                        onChange={(e) => setDesignForm({ ...designForm, primary_color: e.target.value })}
+                        className="flex-1 px-4 py-2.5 rounded-xl border border-gray-200 dark:border-gray-700 bg-gray-50 dark:bg-gray-900 text-gray-900 dark:text-white text-sm font-mono focus:ring-2 focus:ring-indigo-500 focus:outline-none"
                       />
                     </div>
                   </div>
-                  <div className="flex-1 overflow-y-auto">
-                    {chatSessions.map((session) => {
-                      const isActive = session.id === selectedSessionId;
-                      return (
-                        <button
-                          key={session.id}
-                          onClick={() => {
-                            setSelectedSessionId(session.id);
-                            console.log(`Switched interaction logs to session: ${session.visitor}`);
-                          }}
-                          className={`w-full text-left p-4 border-b border-gray-100 dark:border-gray-800/50 transition-all ${
-                            isActive 
-                              ? "bg-indigo-50 dark:bg-indigo-500/10 border-l-4 border-l-indigo-600 dark:border-l-indigo-500" 
-                              : "hover:bg-gray-50 dark:hover:bg-gray-900 border-l-4 border-l-transparent"
-                          }`}
-                        >
-                          <div className="flex justify-between items-start mb-1">
-                            <span className="font-medium text-sm text-gray-900 dark:text-white">{session.visitor}</span>
-                            <span className="text-xs text-gray-500 dark:text-gray-400 flex items-center">
-                              <Clock className="w-3.5 h-3.5 mr-1" />
-                              {session.time}
-                            </span>
-                          </div>
-                          <div className="text-xs text-gray-500 dark:text-gray-400">
-                            {session.messages.length} messages
-                          </div>
-                        </button>
-                      );
-                    })}
-                  </div>
-                </div>
 
-                {/* Messages view */}
-                <div className="hidden md:flex flex-1 flex-col bg-gray-50 dark:bg-[#111] overflow-hidden">
-                  <div className="p-4 border-b border-gray-200 dark:border-gray-800 bg-white dark:bg-[#0a0a0a] flex items-center justify-between shadow-sm flex-shrink-0">
-                    <div className="flex items-center space-x-3">
-                      <div className="w-10 h-10 rounded-full bg-indigo-100 dark:bg-indigo-900/30 flex items-center justify-center">
-                        <User className="w-5 h-5 text-indigo-600 dark:text-indigo-400" />
-                      </div>
-                      <div>
-                        <h3 className="text-sm font-medium text-gray-900 dark:text-white">{currentSession.visitor}</h3>
-                        <p className="text-xs text-emerald-600 dark:text-emerald-400 flex items-center">
-                          <span className="w-1.5 h-1.5 rounded-full bg-emerald-500 mr-1.5"></span>
-                          Live Conversation
-                        </p>
-                      </div>
+                  {/* Bubble Color Picker */}
+                  <div>
+                    <label className="block text-sm font-semibold text-gray-700 dark:text-gray-300 mb-2">
+                      Bot Bubble Color (HEX)
+                    </label>
+                    <div className="flex items-center gap-3">
+                      <input
+                        type="color"
+                        value={designForm.bubble_color}
+                        onChange={(e) => setDesignForm({ ...designForm, bubble_color: e.target.value })}
+                        className="w-12 h-12 rounded-xl border-none cursor-pointer bg-transparent"
+                      />
+                      <input
+                        type="text"
+                        value={designForm.bubble_color}
+                        onChange={(e) => setDesignForm({ ...designForm, bubble_color: e.target.value })}
+                        className="flex-1 px-4 py-2.5 rounded-xl border border-gray-200 dark:border-gray-700 bg-gray-50 dark:bg-gray-900 text-gray-900 dark:text-white text-sm font-mono focus:ring-2 focus:ring-indigo-500 focus:outline-none"
+                      />
                     </div>
-                    <button 
-                      onClick={() => console.log("Operator takeover triggered for session:", currentSession.id)}
-                      className="text-sm text-gray-500 dark:text-gray-400 hover:text-gray-900 dark:hover:text-white px-3 py-1.5 rounded-md border border-gray-200 dark:border-gray-700 hover:bg-gray-50 dark:hover:bg-gray-800 transition-colors cursor-pointer"
+                  </div>
+
+                  {/* Logo / Avatar URL */}
+                  <div>
+                    <label className="block text-sm font-semibold text-gray-700 dark:text-gray-300 mb-2">
+                      Custom Logo / Avatar Image URL
+                    </label>
+                    <input
+                      type="url"
+                      value={designForm.logo_url}
+                      onChange={(e) => setDesignForm({ ...designForm, logo_url: e.target.value })}
+                      placeholder="https://example.com/logo.png"
+                      className="w-full px-4 py-2.5 rounded-xl border border-gray-200 dark:border-gray-700 bg-gray-50 dark:bg-gray-900 text-gray-900 dark:text-white text-sm focus:ring-2 focus:ring-indigo-500 focus:outline-none"
+                    />
+                  </div>
+
+                  {/* Launcher Icon Style */}
+                  <div>
+                    <label className="block text-sm font-semibold text-gray-700 dark:text-gray-300 mb-2">
+                      Launcher Icon Style
+                    </label>
+                    <select
+                      value={designForm.launcher_style}
+                      onChange={(e) => setDesignForm({ ...designForm, launcher_style: e.target.value })}
+                      className="w-full px-4 py-2.5 rounded-xl border border-gray-200 dark:border-gray-700 bg-gray-50 dark:bg-gray-900 text-gray-900 dark:text-white text-sm focus:ring-2 focus:ring-indigo-500 focus:outline-none"
                     >
-                      Takeover Chat
-                    </button>
+                      <option value="chat-bubble">Chat Bubble Icon</option>
+                      <option value="sparkles">Sparkles / Magic AI Icon</option>
+                      <option value="bot-head">Bot Head Icon</option>
+                    </select>
                   </div>
 
-                  <div className="flex-1 overflow-y-auto p-6 space-y-6">
-                    {currentSession.messages.map((message) => {
-                      const isVisitor = message.sender === "visitor";
-                      return (
-                        <div key={message.id} className={`flex ${isVisitor ? "justify-end" : "justify-start items-end space-x-2"}`}>
-                          {!isVisitor && (
-                            <div className="w-8 h-8 rounded-full bg-indigo-500 flex items-center justify-center flex-shrink-0">
-                              <Bot className="w-4 h-4 text-white" />
-                            </div>
-                          )}
-                          <div className={`rounded-2xl px-4 py-3 max-w-[80%] text-sm shadow-sm ${
-                            isVisitor 
-                              ? "bg-indigo-600 text-white rounded-tr-sm" 
-                              : "bg-white dark:bg-gray-800 text-gray-900 dark:text-gray-100 rounded-bl-sm border border-gray-100 dark:border-gray-700"
-                          }`}>
-                            <p>{message.text}</p>
-                            <span className={`text-xs mt-1 block ${isVisitor ? "text-indigo-200 text-right" : "text-gray-400 dark:text-gray-500"}`}>
-                              {message.time}
-                            </span>
-                          </div>
-                        </div>
-                      );
-                    })}
-                  </div>
-                  
-                  {/* Chat input mock */}
-                  <div className="p-4 bg-white dark:bg-[#0a0a0a] border-t border-gray-200 dark:border-gray-800 flex-shrink-0">
-                    <div className="flex items-center bg-gray-50 dark:bg-gray-900 rounded-lg border border-gray-200 dark:border-gray-700 px-3 py-2">
-                      <input 
-                        type="text" 
-                        placeholder="Type a message to take over..." 
-                        className="flex-1 bg-transparent border-none focus:ring-0 text-sm text-gray-900 dark:text-white placeholder-gray-500 py-1 outline-none"
-                        disabled
-                      />
-                      <button disabled className="p-1.5 text-gray-400 transition-colors">
-                        <Search className="w-4 h-4 rotate-90" />
-                      </button>
-                    </div>
-                  </div>
-                </div>
-              </div>
-            </div>
-          )}
-
-          {activeTab === "settings" && (
-            <div className="p-6 md:p-8">
-              <header className="mb-8">
-                <h1 className="text-2xl font-bold text-gray-900 dark:text-white">Deployment Settings</h1>
-                <p className="text-gray-500 dark:text-gray-400 mt-1">Configure and deploy your assistant to your website.</p>
-              </header>
-
-              <div className="max-w-4xl space-y-8">
-                {/* Embed Code Card */}
-                <div className="bg-white dark:bg-[#111] rounded-2xl border border-gray-100 dark:border-gray-800 shadow-sm overflow-hidden">
-                  <div className="px-6 py-5 border-b border-gray-100 dark:border-gray-800 flex items-center space-x-3">
-                    <div className="w-10 h-10 rounded-lg bg-indigo-50 dark:bg-indigo-500/10 flex items-center justify-center">
-                      <Code className="w-5 h-5 text-indigo-600 dark:text-indigo-400" />
-                    </div>
-                    <div>
-                      <h2 className="text-lg font-semibold text-gray-900 dark:text-white">Embed Code</h2>
-                      <p className="text-sm text-gray-500 dark:text-gray-400">Copy and paste this code snippet into the &lt;head&gt; of your website.</p>
-                    </div>
-                  </div>
-                  
-                  <div className="p-6 bg-gray-50 dark:bg-[#0a0a0a]">
-                    <div className="relative group rounded-xl overflow-hidden bg-[#1e1e1e] border border-gray-800">
-                      <div className="flex items-center justify-between px-4 py-2 bg-[#2d2d2d] border-b border-gray-800">
-                        <div className="flex items-center space-x-2 text-xs text-gray-400">
-                          <Terminal className="w-4 h-4" />
-                          <span>index.html</span>
-                        </div>
-                        <button
-                          onClick={handleCopyCode}
-                          className="flex items-center space-x-1.5 px-2.5 py-1 rounded-md bg-white/5 hover:bg-white/10 text-gray-300 hover:text-white transition-colors text-xs font-medium cursor-pointer"
-                        >
-                          {copied ? (
-                            <>
-                              <Check className="w-3.5 h-3.5 text-emerald-400" />
-                              <span className="text-emerald-400">Copied!</span>
-                            </>
-                          ) : (
-                            <>
-                              <Copy className="w-3.5 h-3.5" />
-                              <span>Copy Code</span>
-                            </>
-                          )}
-                        </button>
-                      </div>
-                      <div className="p-4 overflow-x-auto">
-                        <pre className="text-sm font-mono text-gray-300 leading-relaxed">
-                          <code>
-                            <span className="text-pink-400">&lt;script&gt;</span>{"\n"}
-                            {"  "}<span className="text-blue-400">window</span>.B_BOT_CONFIG = {"{"}{"\n"}
-                            {"    "}clientId: <span className="text-emerald-400">&quot;b_bot_1a2b3c4d&quot;</span>,{"\n"}
-                            {"    "}theme: <span className="text-emerald-400">&quot;{brandColor}&quot;</span>,{"\n"}
-                            {"    "}position: <span className="text-emerald-400">&quot;bottom-right&quot;</span>{"\n"}
-                            {"  "}{"}"};{"\n"}
-                            <span className="text-pink-400">&lt;/script&gt;</span>{"\n"}
-                            <span className="text-pink-400">&lt;script</span> <span className="text-blue-300">src</span>=<span className="text-emerald-400">&quot;https://cdn.b.bot/widget/v1.js&quot;</span> <span className="text-blue-300">async defer</span><span className="text-pink-400">&gt;&lt;/script&gt;</span>
-                          </code>
-                        </pre>
-                      </div>
-                    </div>
-                  </div>
-                </div>
-
-                {/* Configuration Card */}
-                <div className="bg-white dark:bg-[#111] p-6 rounded-2xl border border-gray-100 dark:border-gray-800 shadow-sm">
-                  <h2 className="text-lg font-semibold text-gray-900 dark:text-white mb-6">Widget Settings</h2>
-                  
-                  <div className="space-y-6">
-                    <div>
-                      <label className="block text-sm font-medium text-gray-700 dark:text-gray-300 mb-2">
-                        Brand Color Theme
-                      </label>
-                      <div className="flex items-center space-x-3">
-                        {[
-                          { id: "indigo", bg: "bg-indigo-600" },
-                          { id: "rose", bg: "bg-rose-500" },
-                          { id: "emerald", bg: "bg-emerald-500" },
-                          { id: "amber", bg: "bg-amber-500" },
-                          { id: "dark", bg: "bg-gray-900 dark:bg-white" }
-                        ].map((color) => (
-                          <button
-                            key={color.id}
-                            onClick={() => {
-                              setBrandColor(color.id);
-                              console.log("Updated brand color to:", color.id);
-                            }}
-                            className={`w-10 h-10 rounded-lg ${color.bg} border-2 cursor-pointer transition-all ${
-                              brandColor === color.id 
-                                ? "border-indigo-500 scale-110 ring-2 ring-indigo-500/20" 
-                                : "border-transparent hover:scale-105"
-                            }`}
-                          />
-                        ))}
-                      </div>
-                    </div>
-                    
-                    <hr className="border-gray-100 dark:border-gray-800" />
-                    
+                  {/* Pro Plan Remove Branding Toggle */}
+                  <div className="pt-2 border-t border-gray-100 dark:border-gray-800">
                     <div className="flex items-center justify-between">
                       <div>
-                        <h3 className="text-sm font-medium text-gray-900 dark:text-white">Remove Branding</h3>
-                        <p className="text-sm text-gray-500 dark:text-gray-400 mt-1">Hide the &quot;Powered by B.bot&quot; badge from the widget.</p>
+                        <div className="flex items-center gap-2">
+                          <span className="text-sm font-semibold text-gray-900 dark:text-white">Remove &quot;Powered by B.bot&quot; Branding</span>
+                          {isProPlan ? (
+                            <span className="text-[10px] bg-emerald-500/10 text-emerald-500 border border-emerald-500/20 font-bold px-2 py-0.5 rounded-full">PRO UNLOCKED</span>
+                          ) : (
+                            <span className="text-[10px] bg-amber-500/10 text-amber-500 border border-amber-500/20 font-bold px-2 py-0.5 rounded-full">PRO PLAN ONLY</span>
+                          )}
+                        </div>
+                        <p className="text-xs text-gray-500 dark:text-gray-400 mt-1">
+                          Hide the branding badge at the bottom of your embedded widget.
+                        </p>
                       </div>
-                      <button 
-                        onClick={() => {
-                          setRemoveBranding(!removeBranding);
-                          console.log("Toggled branding badge:", !removeBranding);
-                        }}
-                        className={`relative inline-flex h-6 w-11 flex-shrink-0 cursor-pointer rounded-full border-2 border-transparent transition-colors duration-200 ease-in-out focus:outline-none focus:ring-2 focus:ring-indigo-600 focus:ring-offset-2 ${
-                          removeBranding ? "bg-indigo-600" : "bg-gray-200 dark:bg-gray-800"
-                        }`}
+
+                      <button
+                        type="button"
+                        disabled={!isProPlan}
+                        onClick={() => setDesignForm({ ...designForm, remove_branding: !designForm.remove_branding })}
+                        className={`relative inline-flex h-6 w-11 flex-shrink-0 cursor-pointer rounded-full border-2 border-transparent transition-colors duration-200 ease-in-out focus:outline-none ${
+                          designForm.remove_branding ? "bg-indigo-600" : "bg-gray-200 dark:bg-gray-800"
+                        } ${!isProPlan ? "opacity-40 cursor-not-allowed" : ""}`}
                       >
                         <span className={`pointer-events-none inline-block h-5 w-5 transform rounded-full bg-white shadow ring-0 transition duration-200 ease-in-out ${
-                          removeBranding ? "translate-x-5" : "translate-x-0"
+                          designForm.remove_branding ? "translate-x-5" : "translate-x-0"
                         }`} />
                       </button>
                     </div>
                   </div>
+
+                  <div className="pt-4 flex justify-end">
+                    <button
+                      type="submit"
+                      disabled={savingDesign}
+                      className="inline-flex items-center justify-center px-6 py-3 rounded-xl font-semibold text-sm text-white bg-indigo-600 hover:bg-indigo-700 transition-colors shadow-md shadow-indigo-500/20 disabled:opacity-50 cursor-pointer"
+                    >
+                      {savingDesign ? (
+                        <>
+                          <RefreshCw className="w-4 h-4 mr-2 animate-spin" />
+                          Saving Design...
+                        </>
+                      ) : (
+                        "Save Design Settings"
+                      )}
+                    </button>
+                  </div>
+                </form>
+
+                {/* Real-time Live Preview Widget */}
+                <div className="lg:col-span-5 flex flex-col items-center">
+                  <div className="w-full bg-white dark:bg-[#111] p-4 rounded-2xl border border-gray-100 dark:border-gray-800/80 shadow-lg">
+                    <div className="text-xs font-semibold uppercase tracking-wider text-gray-400 mb-3 text-center flex items-center justify-center gap-2">
+                      <Sparkles className="w-3.5 h-3.5 text-indigo-500" />
+                      Live Widget Visual Preview
+                    </div>
+
+                    {/* Simulated Widget Window */}
+                    <div className="w-full rounded-2xl overflow-hidden border border-gray-200 dark:border-gray-800 shadow-xl bg-slate-50 flex flex-col h-[480px]">
+                      {/* Header */}
+                      <div
+                        style={{ backgroundColor: designForm.primary_color }}
+                        className="p-4 text-white font-semibold flex items-center justify-between transition-colors duration-200"
+                      >
+                        <div className="flex items-center space-x-3">
+                          {designForm.logo_url ? (
+                            <img src={designForm.logo_url} alt="Avatar" className="w-7 h-7 rounded-full object-cover border border-white/50" />
+                          ) : (
+                            <div className="w-2.5 h-2.5 rounded-full bg-emerald-400 border border-white" />
+                          )}
+                          <span className="text-sm font-semibold">{currentBot?.name || "B.bot Assistant"}</span>
+                        </div>
+                        <X className="w-4 h-4 opacity-75" />
+                      </div>
+
+                      {/* Messages area */}
+                      <div className="flex-1 p-4 space-y-3 overflow-y-auto bg-slate-100">
+                        <div className="flex justify-start">
+                          <div
+                            style={{ backgroundColor: designForm.bubble_color }}
+                            className="max-w-[80%] p-3 rounded-2xl rounded-bl-xs text-xs text-gray-800 shadow-sm border border-black/5"
+                          >
+                            Hello! How can I assist you today?
+                          </div>
+                        </div>
+
+                        <div className="flex justify-end">
+                          <div
+                            style={{ backgroundColor: designForm.primary_color }}
+                            className="max-w-[80%] p-3 rounded-2xl rounded-br-xs text-xs text-white shadow-sm"
+                          >
+                            Can I see your documentation and pricing?
+                          </div>
+                        </div>
+
+                        <div className="flex justify-start">
+                          <div
+                            style={{ backgroundColor: designForm.bubble_color }}
+                            className="max-w-[80%] p-3 rounded-2xl rounded-bl-xs text-xs text-gray-800 shadow-sm border border-black/5"
+                          >
+                            Of course! All plans include full AI features and Supabase integration.
+                          </div>
+                        </div>
+                      </div>
+
+                      {/* Branding Footer */}
+                      {!designForm.remove_branding && (
+                        <div className="text-[10px] text-center text-gray-400 py-1 bg-white border-t border-gray-100 font-medium">
+                          ⚡ Powered by B.bot
+                        </div>
+                      )}
+
+                      {/* Input Tray */}
+                      <div className="p-3 bg-white border-t border-gray-200 flex gap-2 items-center">
+                        <input
+                          type="text"
+                          disabled
+                          placeholder="Type a message..."
+                          className="flex-1 bg-slate-100 text-xs px-3 py-2 rounded-full outline-none"
+                        />
+                        <button
+                          style={{ backgroundColor: designForm.primary_color }}
+                          className="w-8 h-8 rounded-full text-white flex items-center justify-center shadow-md"
+                        >
+                          <SendIcon className="w-3.5 h-3.5" />
+                        </button>
+                      </div>
+                    </div>
+                  </div>
+                </div>
+              </div>
+            </div>
+          )}
+
+          {/* ================================================================= */}
+          {/* MODULE 4: INTERACTION LOGS & PRIORITY HUMAN HANDOFF               */}
+          {/* ================================================================= */}
+          {activeTab === "logs" && (
+            <div className="flex flex-col h-[calc(100vh-65px)] md:h-screen overflow-hidden">
+              <header className="px-6 py-4 border-b border-gray-200 dark:border-gray-800 flex-shrink-0 bg-white dark:bg-[#0a0a0a] flex items-center justify-between">
+                <div>
+                  <h1 className="text-xl font-bold text-gray-900 dark:text-white">Interaction Logs</h1>
+                  <p className="text-xs text-gray-500 dark:text-gray-400">
+                    Live chat sessions with priority human handoff tagging.
+                  </p>
+                </div>
+                <button
+                  onClick={() => currentBotId && loadLogs(currentBotId)}
+                  className="px-3 py-1.5 rounded-lg text-xs border border-gray-200 dark:border-gray-700 flex items-center gap-1.5 hover:bg-gray-100 dark:hover:bg-gray-800 cursor-pointer"
+                >
+                  <RefreshCw className={`w-3.5 h-3.5 ${loadingLogs ? "animate-spin text-indigo-500" : ""}`} />
+                  Refresh Logs
+                </button>
+              </header>
+
+              <div className="flex-1 flex overflow-hidden">
+                
+                {/* Session Sidebar List */}
+                <div className="w-full md:w-80 border-r border-gray-200 dark:border-gray-800 flex flex-col bg-white dark:bg-[#0a0a0a]">
+                  <div className="p-3 border-b border-gray-200 dark:border-gray-800">
+                    <div className="relative">
+                      <Search className="w-4 h-4 text-gray-400 absolute left-3 top-2.5" />
+                      <input
+                        type="text"
+                        value={logSearchQuery}
+                        onChange={(e) => setLogSearchQuery(e.target.value)}
+                        placeholder="Search logs..."
+                        className="w-full pl-9 pr-3 py-1.5 rounded-lg border border-gray-200 dark:border-gray-700 bg-gray-50 dark:bg-gray-900 text-xs focus:outline-none"
+                      />
+                    </div>
+                  </div>
+
+                  <div className="flex-1 overflow-y-auto">
+                    {filteredSessions.length === 0 ? (
+                      <div className="p-6 text-center text-xs text-gray-400">
+                        No chat sessions recorded yet for this assistant.
+                      </div>
+                    ) : (
+                      filteredSessions.map((session) => {
+                        const isSelected = session.id === selectedSessionId;
+                        const isPriority = session.priority || session.status === "needs_human";
+
+                        return (
+                          <button
+                            key={session.id}
+                            onClick={() => setSelectedSessionId(session.id)}
+                            className={`w-full p-4 border-b border-gray-100 dark:border-gray-800/60 text-left transition-all relative ${
+                              isSelected
+                                ? "bg-indigo-50 dark:bg-indigo-500/10 border-l-4 border-l-indigo-600"
+                                : "hover:bg-gray-50 dark:hover:bg-gray-900/50"
+                            }`}
+                          >
+                            <div className="flex justify-between items-start mb-1">
+                              <span className="font-semibold text-xs text-gray-900 dark:text-white truncate max-w-[140px]">
+                                {session.visitor}
+                              </span>
+                              <span className="text-[10px] text-gray-400">
+                                {new Date(session.last_message_at).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })}
+                              </span>
+                            </div>
+
+                            {/* Priority Handoff Visual Badge */}
+                            {isPriority && (
+                              <div className="inline-flex items-center gap-1 bg-rose-500/10 text-rose-500 border border-rose-500/20 text-[10px] font-bold px-2 py-0.5 rounded-md my-1 animate-pulse">
+                                <AlertTriangle className="w-3 h-3" />
+                                NEEDS HUMAN
+                              </div>
+                            )}
+
+                            {session.user_email && (
+                              <div className="text-[11px] text-indigo-400 flex items-center gap-1 mt-0.5 truncate">
+                                <Mail className="w-3 h-3" />
+                                {session.user_email}
+                              </div>
+                            )}
+
+                            <div className="text-[11px] text-gray-500 dark:text-gray-400 mt-1 truncate">
+                              {session.messages[session.messages.length - 1]?.message_text || "No messages"}
+                            </div>
+                          </button>
+                        );
+                      })
+                    )}
+                  </div>
+                </div>
+
+                {/* Session Message Stream View */}
+                <div className="hidden md:flex flex-1 flex-col bg-gray-50 dark:bg-[#111] overflow-hidden">
+                  {selectedLogSession ? (
+                    <>
+                      <div className="p-4 bg-white dark:bg-[#0a0a0a] border-b border-gray-200 dark:border-gray-800 flex items-center justify-between flex-shrink-0">
+                        <div className="flex items-center space-x-3">
+                          <div className="w-9 h-9 rounded-full bg-indigo-500/10 flex items-center justify-center text-indigo-500 font-bold text-xs">
+                            {selectedLogSession.visitor.slice(0, 2).toUpperCase()}
+                          </div>
+                          <div>
+                            <div className="flex items-center gap-2">
+                              <h3 className="text-sm font-semibold text-gray-900 dark:text-white">
+                                {selectedLogSession.visitor}
+                              </h3>
+                              {(selectedLogSession.priority || selectedLogSession.status === "needs_human") && (
+                                <span className="bg-rose-500/10 text-rose-500 border border-rose-500/20 text-[10px] font-bold px-2 py-0.5 rounded-full">
+                                  PRIORITY HANDOFF
+                                </span>
+                              )}
+                            </div>
+                            {selectedLogSession.user_email && (
+                              <p className="text-xs text-indigo-500 font-medium">
+                                Email: {selectedLogSession.user_email}
+                              </p>
+                            )}
+                          </div>
+                        </div>
+                      </div>
+
+                      <div className="flex-1 overflow-y-auto p-6 space-y-4">
+                        {selectedLogSession.messages.map((m) => {
+                          const isUser = m.sender === "user";
+                          return (
+                            <div key={m.id} className={`flex ${isUser ? "justify-end" : "justify-start"}`}>
+                              <div className={`max-w-[75%] p-3.5 rounded-2xl text-xs leading-relaxed shadow-sm ${
+                                isUser
+                                  ? "bg-indigo-600 text-white rounded-br-xs"
+                                  : "bg-white dark:bg-gray-800 text-gray-900 dark:text-gray-100 rounded-bl-xs border border-gray-100 dark:border-gray-700"
+                              }`}>
+                                <p>{m.message_text}</p>
+                                <span className="text-[9px] opacity-60 mt-1 block text-right">
+                                  {new Date(m.created_at).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })}
+                                </span>
+                              </div>
+                            </div>
+                          );
+                        })}
+                      </div>
+                    </>
+                  ) : (
+                    <div className="flex-1 flex items-center justify-center text-gray-400 text-sm">
+                      Select a session from the list to view interaction logs.
+                    </div>
+                  )}
+                </div>
+              </div>
+            </div>
+          )}
+
+          {/* Settings & Account Tabs */}
+          {activeTab === "settings" && (
+            <div className="p-6 md:p-8 max-w-4xl mx-auto space-y-8">
+              <header>
+                <h1 className="text-2xl font-bold text-gray-900 dark:text-white">Deployment Settings</h1>
+                <p className="text-gray-500 dark:text-gray-400 mt-1 text-sm">Embed code snippet for your website.</p>
+              </header>
+
+              <div className="bg-white dark:bg-[#111] rounded-2xl border border-gray-100 dark:border-gray-800/80 shadow-sm p-6 space-y-4">
+                <div className="flex items-center justify-between">
+                  <h2 className="text-lg font-semibold text-gray-900 dark:text-white">HTML Embed Code</h2>
+                  <button
+                    onClick={() => {
+                      const snippet = `<script src="${window.location.origin}/api/widget" data-bot-id="${currentBotId || 'YOUR_BOT_ID'}" async defer></script>`;
+                      navigator.clipboard.writeText(snippet);
+                      setCopiedCode(true);
+                      setTimeout(() => setCopiedCode(false), 2000);
+                    }}
+                    className="inline-flex items-center px-3 py-1.5 rounded-lg text-xs font-semibold text-indigo-600 bg-indigo-50 dark:bg-indigo-500/10 border border-indigo-500/20 cursor-pointer"
+                  >
+                    {copiedCode ? <Check className="w-3.5 h-3.5 mr-1" /> : <Copy className="w-3.5 h-3.5 mr-1" />}
+                    {copiedCode ? "Copied!" : "Copy Script"}
+                  </button>
+                </div>
+                <div className="p-4 bg-slate-900 rounded-xl font-mono text-xs text-emerald-400 overflow-x-auto">
+                  <code>
+                    &lt;script src=&quot;{typeof window !== "undefined" ? window.location.origin : ""}/api/widget&quot; data-bot-id=&quot;{currentBotId || "YOUR_BOT_ID"}&quot; async defer&gt;&lt;/script&gt;
+                  </code>
                 </div>
               </div>
             </div>
           )}
 
           {activeTab === "account" && (
-            <div className="p-6 md:p-8">
-              <header className="mb-8">
+            <div className="p-6 md:p-8 max-w-xl mx-auto space-y-6">
+              <header>
                 <h1 className="text-2xl font-bold text-gray-900 dark:text-white">Account Settings</h1>
-                <p className="text-gray-500 dark:text-gray-400 mt-1">Manage your personal profile and account credentials.</p>
+                <p className="text-gray-500 dark:text-gray-400 mt-1 text-sm">Manage user profile details.</p>
               </header>
 
-              <div className="max-w-xl">
-                <div className="bg-white dark:bg-[#111] p-6 rounded-2xl border border-gray-100 dark:border-gray-800 shadow-sm">
-                  <h2 className="text-lg font-semibold text-gray-900 dark:text-white mb-6">Profile Details</h2>
-
-                  {profileMessage && (
-                    <div className={`p-4 rounded-xl mb-6 text-sm text-center ${
-                      profileMessage.type === "success" 
-                        ? "bg-emerald-500/10 border border-emerald-500/30 text-emerald-400" 
-                        : "bg-red-500/10 border border-red-500/30 text-red-400"
-                    }`}>
-                      {profileMessage.text}
-                    </div>
-                  )}
-
-                  <form onSubmit={handleUpdateProfile} className="space-y-6">
-                    <div>
-                      <label className="block text-sm font-medium text-gray-700 dark:text-gray-300 mb-2">
-                        Email Address
-                      </label>
-                      <input
-                        type="email"
-                        disabled
-                        value={user?.email || ""}
-                        className="block w-full px-4 py-2.5 border border-gray-200 dark:border-gray-700 rounded-lg bg-gray-50 dark:bg-gray-900/50 text-gray-500 dark:text-gray-400 cursor-not-allowed text-sm focus:outline-none"
-                      />
-                      <p className="text-xs text-gray-400 mt-1.5">Your email address cannot be changed, it is linked to your Google Account.</p>
-                    </div>
-
-                    <div>
-                      <label htmlFor="full-name" className="block text-sm font-medium text-gray-700 dark:text-gray-300 mb-2">
-                        Full Name
-                      </label>
-                      <input
-                        id="full-name"
-                        type="text"
-                        required
-                        value={fullName}
-                        onChange={(e) => setFullName(e.target.value)}
-                        className="block w-full px-4 py-2.5 border border-gray-200 dark:border-gray-700 rounded-lg bg-gray-50 dark:bg-gray-900 text-gray-900 dark:text-white placeholder-gray-500 focus:outline-none focus:ring-2 focus:ring-indigo-500 focus:border-indigo-500 text-sm transition-colors"
-                        placeholder="John Doe"
-                      />
-                    </div>
-
-                    <div>
-                      <label htmlFor="dob" className="block text-sm font-medium text-gray-700 dark:text-gray-300 mb-2">
-                        Date of Birth
-                      </label>
-                      <input
-                        id="dob"
-                        type="date"
-                        value={dob}
-                        onChange={(e) => setDob(e.target.value)}
-                        className="block w-full px-4 py-2.5 border border-gray-200 dark:border-gray-700 rounded-lg bg-gray-50 dark:bg-gray-900 text-gray-900 dark:text-white focus:outline-none focus:ring-2 focus:ring-indigo-500 focus:border-indigo-500 text-sm transition-colors"
-                      />
-                    </div>
-
-                    <button
-                      type="submit"
-                      disabled={updatingProfile}
-                      className="w-full inline-flex items-center justify-center px-6 py-2.5 border border-transparent text-sm font-medium rounded-lg shadow-sm text-white bg-indigo-600 hover:bg-indigo-700 focus:outline-none focus:ring-2 focus:ring-offset-2 focus:ring-indigo-500 transition-colors disabled:opacity-75 cursor-pointer"
-                    >
-                      {updatingProfile ? (
-                        <>
-                          <RefreshCw className="h-4 w-4 mr-2 animate-spin" />
-                          Saving Changes...
-                        </>
-                      ) : (
-                        "Save Profile"
-                      )}
-                    </button>
-                  </form>
+              <form onSubmit={handleUpdateProfile} className="bg-white dark:bg-[#111] p-6 rounded-2xl border border-gray-100 dark:border-gray-800 shadow-sm space-y-4">
+                {profileMessage && (
+                  <div className={`p-3 rounded-lg text-xs font-medium text-center ${profileMessage.type === 'success' ? 'bg-emerald-500/10 text-emerald-400' : 'bg-rose-500/10 text-rose-400'}`}>
+                    {profileMessage.text}
+                  </div>
+                )}
+                <div>
+                  <label className="block text-xs font-semibold text-gray-400 mb-1">Email Address</label>
+                  <input type="email" disabled value={user?.email || ""} className="w-full px-3 py-2 rounded-lg border border-gray-700 bg-gray-900 text-gray-500 text-xs" />
                 </div>
-              </div>
+                <div>
+                  <label className="block text-xs font-semibold text-gray-300 mb-1">Full Name</label>
+                  <input type="text" value={fullName} onChange={(e) => setFullName(e.target.value)} className="w-full px-3 py-2 rounded-lg border border-gray-700 bg-gray-900 text-white text-xs" />
+                </div>
+                <div>
+                  <label className="block text-xs font-semibold text-gray-300 mb-1">Date of Birth</label>
+                  <input type="date" value={dob} onChange={(e) => setDob(e.target.value)} className="w-full px-3 py-2 rounded-lg border border-gray-700 bg-gray-900 text-white text-xs" />
+                </div>
+                <button type="submit" disabled={updatingProfile} className="w-full py-2.5 rounded-lg bg-indigo-600 text-white text-xs font-semibold cursor-pointer">
+                  {updatingProfile ? "Saving..." : "Save Profile"}
+                </button>
+              </form>
             </div>
           )}
+
         </div>
       </div>
+
+      {/* Create New Bot Modal */}
+      {showCreateModal && (
+        <div className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-black/60 backdrop-blur-sm">
+          <div className="bg-white dark:bg-[#111] max-w-md w-full p-6 rounded-2xl border border-gray-100 dark:border-gray-800 shadow-2xl space-y-4">
+            <h3 className="text-lg font-bold text-gray-900 dark:text-white">Create New Assistant</h3>
+            {createBotError && (
+              <div className="p-3 bg-rose-500/10 border border-rose-500/20 text-rose-500 text-xs rounded-xl font-medium">
+                {createBotError}
+              </div>
+            )}
+            <form onSubmit={handleCreateBot} className="space-y-4">
+              <div>
+                <label className="block text-xs font-semibold text-gray-300 mb-1">Bot Name</label>
+                <input
+                  type="text"
+                  required
+                  value={newBotName}
+                  onChange={(e) => setNewBotName(e.target.value)}
+                  placeholder="e.g. Sales Assistant"
+                  className="w-full px-3 py-2 rounded-xl border border-gray-700 bg-gray-900 text-white text-xs"
+                />
+              </div>
+              <div>
+                <label className="block text-xs font-semibold text-gray-300 mb-1">Target Website URL</label>
+                <input
+                  type="url"
+                  required
+                  value={newBotUrl}
+                  onChange={(e) => setNewBotUrl(e.target.value)}
+                  placeholder="https://example.com"
+                  className="w-full px-3 py-2 rounded-xl border border-gray-700 bg-gray-900 text-white text-xs"
+                />
+              </div>
+              <div className="flex justify-end gap-2 pt-2">
+                <button
+                  type="button"
+                  onClick={() => setShowCreateModal(false)}
+                  className="px-4 py-2 rounded-xl border border-gray-700 text-xs font-semibold text-gray-400"
+                >
+                  Cancel
+                </button>
+                <button
+                  type="submit"
+                  disabled={creatingBot}
+                  className="px-4 py-2 rounded-xl bg-indigo-600 text-white text-xs font-semibold cursor-pointer"
+                >
+                  {creatingBot ? "Creating..." : "Create Bot"}
+                </button>
+              </div>
+            </form>
+          </div>
+        </div>
+      )}
+
+      {/* Double-Confirmation Delete Bot Modal (Module 2) */}
+      {showDeleteModal && currentBot && (
+        <div className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-black/70 backdrop-blur-sm">
+          <div className="bg-white dark:bg-[#111] max-w-md w-full p-6 rounded-2xl border border-rose-500/20 shadow-2xl space-y-4">
+            <div className="flex items-center space-x-3 text-rose-500">
+              <AlertTriangle className="w-6 h-6" />
+              <h3 className="text-lg font-bold text-gray-900 dark:text-white">Delete Assistant Permanently?</h3>
+            </div>
+            <p className="text-xs text-gray-400 leading-relaxed">
+              This action will permanently delete <strong className="text-white">{currentBot.name}</strong>, all associated interaction logs, chat history, and vector embeddings.
+            </p>
+            <p className="text-xs text-gray-400 font-semibold">
+              Type <span className="text-rose-400 select-all font-mono">{currentBot.name}</span> below to confirm:
+            </p>
+            <input
+              type="text"
+              value={deleteConfirmInput}
+              onChange={(e) => setDeleteConfirmInput(e.target.value)}
+              placeholder={currentBot.name}
+              className="w-full px-3 py-2 rounded-xl border border-rose-500/30 bg-gray-900 text-white text-xs focus:ring-2 focus:ring-rose-500 focus:outline-none"
+            />
+            <div className="flex justify-end gap-2 pt-2">
+              <button
+                type="button"
+                onClick={() => {
+                  setShowDeleteModal(false);
+                  setDeleteConfirmInput("");
+                }}
+                className="px-4 py-2 rounded-xl border border-gray-700 text-xs font-semibold text-gray-400"
+              >
+                Cancel
+              </button>
+              <button
+                type="button"
+                disabled={deleteConfirmInput.trim() !== currentBot.name || deletingBot}
+                onClick={handleDeleteBot}
+                className="px-4 py-2 rounded-xl bg-rose-600 hover:bg-rose-700 text-white text-xs font-semibold disabled:opacity-40 cursor-pointer"
+              >
+                {deletingBot ? "Deleting..." : "Permanently Delete"}
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+
     </div>
+  );
+}
+
+// Icon Helper
+function SendIcon(props: React.SVGProps<SVGSVGElement>) {
+  return (
+    <svg viewBox="0 0 24 24" fill="currentColor" {...props}>
+      <path d="M2.01 21L23 12 2.01 3 2 10l15 2-15 2z" />
+    </svg>
   );
 }

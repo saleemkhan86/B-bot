@@ -256,104 +256,143 @@ export async function POST(request: NextRequest) {
       }
     }
 
-    // ── Build system instructions with strict bot_id multi-tenant context ────────
-    const retrievedRagContext = await fetchBotContext(supabase, bot_id, message_text);
+    // ── Human Handoff Intent Detection ─────────────────────────────────
+    const handoffTriggers = [
+      'connect me to a human',
+      'talk to agent',
+      'talk to a human',
+      'speak with human',
+      'speak to agent',
+      'connect to agent',
+      'human support',
+      'representative',
+      'real person',
+      'speak to a person'
+    ];
 
-    const hasValidWebsiteData =
-      botData?.website_data &&
-      (typeof botData.website_data === 'string'
-        ? botData.website_data.trim().length > 0
-        : Object.keys(botData.website_data).length > 0);
+    const lowerMessage = message_text.trim().toLowerCase();
+    const isHandoffRequested = handoffTriggers.some((trigger) => lowerMessage.includes(trigger));
 
-    const directWebsiteContext = hasValidWebsiteData
-      ? typeof botData?.website_data === 'string' ? botData.website_data : JSON.stringify(botData?.website_data)
-      : '';
-
-    const combinedContext = [retrievedRagContext, directWebsiteContext].filter(Boolean).join('\n\n') || 'No additional website context available.';
-
-    const systemPrompt = `${botData?.system_prompt || 'You are a helpful customer support assistant.'}\nContext from company knowledge base:\n${combinedContext}`;
-
-    // ── STEP 2: Call Groq API ─────────────────────────────────
-    const activeApiKey = botData?.groq_api_key || process.env.GROQ_API_KEY;
-    const activeModel = botData?.model_name || DEFAULT_GROQ_MODEL;
-
-    if (!activeApiKey || activeApiKey.trim() === '') {
-      console.error('Chat API: Groq API key is missing.');
-      return NextResponse.json(
-        { error: 'API Key resolution failed. Set GROQ_API_KEY in .env' },
-        { status: 400, headers: corsHeaders }
-      );
-    }
+    // Extract email if message contains an email address (for handoff follow-up)
+    const emailMatch = message_text.match(/[a-zA-Z0-9._%+-]+@[a-zA-Z0-9.-]+\.[a-zA-Z]{2,}/);
+    const capturedEmail = emailMatch ? emailMatch[0] : null;
 
     let botResponseText = '';
-    try {
-      // Check for client disconnect before the AI call
-      if (request.signal.aborted) {
-        console.log('Chat API: Client disconnected before Groq call. Skipping.');
+
+    if (isHandoffRequested) {
+      botResponseText = "I understand! I've notified our support team. Please drop your email address below, along with any specific details about your request. Our team will review our chat history and get back to you directly as soon as possible!";
+      
+      // Asynchronously tag session in Supabase as priority: true & status: 'needs_human'
+      (async () => {
+        try {
+          await supabase
+            .from('chat_sessions')
+            .upsert({
+              id: session_id,
+              bot_id: bot_id,
+              visitor_identifier: 'widget_visitor',
+              status: 'needs_human',
+              priority: true,
+              ...(capturedEmail ? { user_email: capturedEmail } : {}),
+              last_message_at: new Date().toISOString()
+            }, { onConflict: 'id' });
+        } catch (err) {
+          console.error('Failed to set priority handoff on session:', err);
+        }
+      })();
+    } else {
+      // ── Build system instructions with strict bot_id multi-tenant context ────────
+      const retrievedRagContext = await fetchBotContext(supabase, bot_id, message_text);
+
+      const hasValidWebsiteData =
+        botData?.website_data &&
+        (typeof botData.website_data === 'string'
+          ? botData.website_data.trim().length > 0
+          : Object.keys(botData.website_data).length > 0);
+
+      const directWebsiteContext = hasValidWebsiteData
+        ? typeof botData?.website_data === 'string' ? botData.website_data : JSON.stringify(botData?.website_data)
+        : '';
+
+      const combinedContext = [retrievedRagContext, directWebsiteContext].filter(Boolean).join('\n\n') || 'No additional website context available.';
+
+      const systemPrompt = `${botData?.system_prompt || 'You are a helpful customer support assistant.'}\nContext from company knowledge base:\n${combinedContext}`;
+
+      // ── STEP 2: Call Groq API ─────────────────────────────────
+      const activeApiKey = botData?.groq_api_key || process.env.GROQ_API_KEY;
+      const activeModel = botData?.model_name || DEFAULT_GROQ_MODEL;
+      const activeTemp = typeof (botData as any)?.temperature === 'number' ? (botData as any).temperature : 0.7;
+      const customFallback = (botData as any)?.fallback_response || "I'm sorry, I don't have that information.";
+
+      if (!activeApiKey || activeApiKey.trim() === '') {
+        console.error('Chat API: Groq API key is missing.');
         return NextResponse.json(
-          { error: 'Request aborted by client' },
-          { status: 499, headers: corsHeaders }
+          { error: 'API Key resolution failed. Set GROQ_API_KEY in .env' },
+          { status: 400, headers: corsHeaders }
         );
       }
 
-      // Race the Groq call against the client's abort signal
-      const aiPromise = fetch(GROQ_API_URL, {
-        method: 'POST',
-        headers: {
-          'Content-Type': 'application/json',
-          'Authorization': `Bearer ${activeApiKey}`,
-        },
-        body: JSON.stringify({
-          model: activeModel,
-          messages: [
-            { role: 'system', content: systemPrompt },
-            { role: 'user', content: message_text },
-          ],
-          temperature: 1,
-          max_completion_tokens: 1024,
-          top_p: 1,
-          stream: false,
-        }),
-        signal: request.signal, // auto-abort if client disconnects
-      });
-
-      const groqResponse = await aiPromise;
-
-      if (!groqResponse.ok) {
-        const errBody = await groqResponse.text();
-        console.error(`Chat API: Groq returned ${groqResponse.status}:`, errBody);
-
-        if (groqResponse.status === 429) {
+      try {
+        if (request.signal.aborted) {
+          console.log('Chat API: Client disconnected before Groq call. Skipping.');
           return NextResponse.json(
-            { error: 'AI rate limit reached. Please wait a moment.' },
-            { status: 429, headers: corsHeaders }
+            { error: 'Request aborted by client' },
+            { status: 499, headers: corsHeaders }
           );
         }
 
-        return NextResponse.json(
-          { error: 'AI service communication failed' },
-          { status: 500, headers: corsHeaders }
-        );
-      }
+        const aiPromise = fetch(GROQ_API_URL, {
+          method: 'POST',
+          headers: {
+            'Content-Type': 'application/json',
+            'Authorization': `Bearer ${activeApiKey}`,
+          },
+          body: JSON.stringify({
+            model: activeModel,
+            messages: [
+              { role: 'system', content: systemPrompt },
+              { role: 'user', content: message_text },
+            ],
+            temperature: activeTemp,
+            max_completion_tokens: 1024,
+            top_p: 1,
+            stream: false,
+          }),
+          signal: request.signal,
+        });
 
-      const groqData = await groqResponse.json();
-      botResponseText =
-        groqData.choices?.[0]?.message?.content ||
-        "I didn't receive a valid response from the AI service.";
-    } catch (aiErr: unknown) {
-      const errName = aiErr instanceof Error ? aiErr.name : '';
-      if (errName === 'AbortError' || request.signal.aborted) {
-        console.log('Chat API: Client disconnected during Groq call. Aborting gracefully.');
-        return NextResponse.json(
-          { error: 'Request aborted by client' },
-          { status: 499, headers: corsHeaders }
-        );
+        const groqResponse = await aiPromise;
+
+        if (!groqResponse.ok) {
+          const errBody = await groqResponse.text();
+          console.error(`Chat API: Groq returned ${groqResponse.status}:`, errBody);
+
+          if (groqResponse.status === 429) {
+            return NextResponse.json(
+              { error: 'AI rate limit reached. Please wait a moment.' },
+              { status: 429, headers: corsHeaders }
+            );
+          }
+
+          botResponseText = customFallback;
+        } else {
+          const groqData = await groqResponse.json();
+          botResponseText =
+            groqData.choices?.[0]?.message?.content ||
+            customFallback;
+        }
+      } catch (aiErr: unknown) {
+        const errName = aiErr instanceof Error ? aiErr.name : '';
+        if (errName === 'AbortError' || request.signal.aborted) {
+          console.log('Chat API: Client disconnected during Groq call. Aborting gracefully.');
+          return NextResponse.json(
+            { error: 'Request aborted by client' },
+            { status: 499, headers: corsHeaders }
+          );
+        }
+        console.error('Chat API: Groq API call failed:', aiErr);
+        botResponseText = customFallback;
       }
-      console.error('Chat API: Groq API call failed:', aiErr);
-      return NextResponse.json(
-        { error: 'AI service communication failed' },
-        { status: 500, headers: corsHeaders }
-      );
     }
 
     // ── STEP 3: Log to DB (fire-and-forget, non-blocking) ────

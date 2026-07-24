@@ -1,0 +1,37 @@
+import { NextRequest, NextResponse } from 'next/server';
+import { createClient } from '@/utils/supabase/server';
+
+export const dynamic = 'force-dynamic';
+
+interface RouteParams {
+  params: Promise<{ botId: string }>;
+}
+
+export async function GET(req: NextRequest, { params }: RouteParams) {
+  try {
+    const { botId } = await params;
+    const supabase = await createClient();
+
+    const { data: bot, error } = await supabase
+      .from('bots')
+      .select('name, primary_color, bubble_color, logo_url, launcher_style, remove_branding')
+      .eq('id', botId)
+      .single();
+
+    if (error || !bot) {
+      return NextResponse.json({
+        name: 'B.bot Assistant',
+        primary_color: '#6366f1',
+        bubble_color: '#f3f4f6',
+        logo_url: null,
+        launcher_style: 'chat-bubble',
+        remove_branding: false,
+      });
+    }
+
+    return NextResponse.json(bot);
+  } catch (err: unknown) {
+    const msg = err instanceof Error ? err.message : 'Error';
+    return NextResponse.json({ error: msg }, { status: 500 });
+  }
+}
