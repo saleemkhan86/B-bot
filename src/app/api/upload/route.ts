@@ -93,10 +93,28 @@ export async function POST(req: Request) {
   const corsHeaders = getCorsHeaders(req);
 
   try {
-    const body = await req.json();
-    const botId = body.botId || body.bot_id;
-    const title = body.title || 'Uploaded Document';
-    const content = body.content;
+    // Support both JSON and FormData
+    let botId: string;
+    let title: string;
+    let content: string;
+
+    const contentType = req.headers.get('content-type') || '';
+    if (contentType.includes('multipart/form-data')) {
+      const formData = await req.formData();
+      botId = (formData.get('botId') || formData.get('bot_id')) as string;
+      const file = formData.get('file') as File;
+      
+      if (!file) {
+        return NextResponse.json({ error: 'No file uploaded.' }, { status: 400, headers: corsHeaders });
+      }
+      title = file.name;
+      content = await file.text(); // Simple text extraction for txt/csv
+    } else {
+      const body = await req.json();
+      botId = body.botId || body.bot_id;
+      title = body.title || 'Uploaded Document';
+      content = body.content;
+    }
 
     if (!botId || !content || typeof content !== 'string') {
       return NextResponse.json(

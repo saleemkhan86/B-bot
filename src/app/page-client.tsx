@@ -159,6 +159,11 @@ export default function Dashboard() {
   // Deployment code state
   const [copiedCode, setCopiedCode] = useState(false);
 
+  // Knowledge & Training State
+  const [uploadFile, setUploadFile] = useState<File | null>(null);
+  const [uploading, setUploading] = useState(false);
+  const [uploadMessage, setUploadMessage] = useState<{ type: "success" | "error"; text: string } | null>(null);
+
   // 1. Initial Load & Auth Check
   useEffect(() => {
     let isMounted = true;
@@ -446,6 +451,37 @@ export default function Dashboard() {
   const handleLogout = async () => {
     await supabaseRef.auth.signOut();
     router.push("/login");
+  };
+
+  // Upload Knowledge Source
+  const handleUploadKnowledge = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!currentBotId || !uploadFile) return;
+    setUploading(true);
+    setUploadMessage(null);
+
+    const formData = new FormData();
+    formData.append("file", uploadFile);
+    formData.append("botId", currentBotId);
+
+    try {
+      const res = await fetch("/api/upload", {
+        method: "POST",
+        body: formData,
+      });
+      const data = await res.json();
+      if (!res.ok || data.error) {
+        setUploadMessage({ type: "error", text: data.error || "Upload failed." });
+      } else {
+        setUploadMessage({ type: "success", text: "Knowledge source uploaded and processed successfully!" });
+        setUploadFile(null);
+      }
+    } catch (err: unknown) {
+      const msg = err instanceof Error ? err.message : "Upload error";
+      setUploadMessage({ type: "error", text: msg });
+    } finally {
+      setUploading(false);
+    }
   };
 
   // Filter sessions in Interaction Logs
@@ -823,72 +859,18 @@ export default function Dashboard() {
                   />
                 </div>
 
-                {/* AI Model Selection & Temperature Slider */}
-                <div className="grid grid-cols-1 md:grid-cols-2 gap-6 pt-2">
-                  <div>
-                    <label className="block text-sm font-semibold text-gray-700 dark:text-gray-300 mb-2">
-                      AI Model Selection
-                    </label>
-                    <select
-                      value={factoryForm.ai_model}
-                      onChange={(e) => setFactoryForm({ ...factoryForm, ai_model: e.target.value })}
-                      className="w-full px-4 py-2.5 rounded-xl border border-gray-200 dark:border-gray-700 bg-gray-50 dark:bg-gray-900 text-gray-900 dark:text-white text-sm focus:ring-2 focus:ring-indigo-500 focus:outline-none"
-                    >
-                      <option value="gpt-4o">GPT-4o (High Performance)</option>
-                      <option value="gpt-4o-mini">GPT-4o-mini (Fast & Efficient)</option>
-                    </select>
-                  </div>
-
-                  <div>
-                    <div className="flex justify-between items-center mb-2">
-                      <label className="text-sm font-semibold text-gray-700 dark:text-gray-300">
-                        Temperature (Creativity): <span className="text-indigo-500">{factoryForm.temperature}</span>
-                      </label>
-                      <span className="text-xs text-gray-400">0.0 (Precise) to 1.0 (Creative)</span>
-                    </div>
-                    <input
-                      type="range"
-                      min="0.0"
-                      max="1.0"
-                      step="0.05"
-                      value={factoryForm.temperature}
-                      onChange={(e) => setFactoryForm({ ...factoryForm, temperature: parseFloat(e.target.value) })}
-                      className="w-full accent-indigo-600 cursor-pointer h-2 bg-gray-200 dark:bg-gray-700 rounded-lg"
-                    />
-                  </div>
-                </div>
-
-                {/* Confidence Threshold & Custom Fallback */}
-                <div className="grid grid-cols-1 md:grid-cols-2 gap-6 pt-2">
-                  <div>
-                    <div className="flex justify-between items-center mb-2">
-                      <label className="text-sm font-semibold text-gray-700 dark:text-gray-300">
-                        Confidence Threshold: <span className="text-indigo-500">{factoryForm.confidence_threshold}</span>
-                      </label>
-                    </div>
-                    <input
-                      type="range"
-                      min="0.1"
-                      max="0.9"
-                      step="0.05"
-                      value={factoryForm.confidence_threshold}
-                      onChange={(e) => setFactoryForm({ ...factoryForm, confidence_threshold: parseFloat(e.target.value) })}
-                      className="w-full accent-indigo-600 cursor-pointer h-2 bg-gray-200 dark:bg-gray-700 rounded-lg"
-                    />
-                  </div>
-
-                  <div>
-                    <label className="block text-sm font-semibold text-gray-700 dark:text-gray-300 mb-2">
-                      Custom Fallback Response
-                    </label>
-                    <input
-                      type="text"
-                      value={factoryForm.fallback_response}
-                      onChange={(e) => setFactoryForm({ ...factoryForm, fallback_response: e.target.value })}
-                      placeholder="I'm sorry, I don't have that information."
-                      className="w-full px-4 py-2.5 rounded-xl border border-gray-200 dark:border-gray-700 bg-gray-50 dark:bg-gray-900 text-gray-900 dark:text-white text-sm focus:ring-2 focus:ring-indigo-500 focus:outline-none"
-                    />
-                  </div>
+                {/* Custom Fallback Response */}
+                <div>
+                  <label className="block text-sm font-semibold text-gray-700 dark:text-gray-300 mb-2">
+                    Custom Fallback Response
+                  </label>
+                  <input
+                    type="text"
+                    value={factoryForm.fallback_response}
+                    onChange={(e) => setFactoryForm({ ...factoryForm, fallback_response: e.target.value })}
+                    placeholder="I'm sorry, I don't have that information."
+                    className="w-full px-4 py-2.5 rounded-xl border border-gray-200 dark:border-gray-700 bg-gray-50 dark:bg-gray-900 text-gray-900 dark:text-white text-sm focus:ring-2 focus:ring-indigo-500 focus:outline-none"
+                  />
                 </div>
 
                 <div className="pt-4 flex justify-end">
@@ -1301,8 +1283,107 @@ export default function Dashboard() {
             <div className="p-6 md:p-8 max-w-4xl mx-auto space-y-8">
               <header>
                 <h1 className="text-2xl font-bold text-gray-900 dark:text-white">Deployment Settings</h1>
-                <p className="text-gray-500 dark:text-gray-400 mt-1 text-sm">Embed code snippet for your website.</p>
+                <p className="text-gray-500 dark:text-gray-400 mt-1 text-sm">Configure advanced AI options and embed code snippet.</p>
               </header>
+
+              <form onSubmit={handleSaveFactory} className="bg-white dark:bg-[#111] rounded-2xl border border-gray-100 dark:border-gray-800/80 shadow-sm p-6 space-y-6">
+                <h2 className="text-lg font-semibold text-gray-900 dark:text-white mb-4">Advanced Model Settings</h2>
+                
+                {factorySaveMessage && (
+                  <div className={`p-4 rounded-xl text-sm text-center font-medium ${
+                    factorySaveMessage.type === "success" 
+                      ? "bg-emerald-500/10 border border-emerald-500/30 text-emerald-400" 
+                      : "bg-rose-500/10 border border-rose-500/30 text-rose-400"
+                  }`}>
+                    {factorySaveMessage.text}
+                  </div>
+                )}
+
+                <div className="grid grid-cols-1 md:grid-cols-2 gap-6">
+                  <div>
+                    <div className="flex justify-between items-center mb-2">
+                      <label className="text-sm font-semibold text-gray-700 dark:text-gray-300">
+                        Temperature (Creativity): <span className="text-indigo-500">{factoryForm.temperature}</span>
+                      </label>
+                      <span className="text-xs text-gray-400">0.0 (Precise) to 1.0 (Creative)</span>
+                    </div>
+                    <input
+                      type="range"
+                      min="0.0"
+                      max="1.0"
+                      step="0.05"
+                      value={factoryForm.temperature}
+                      onChange={(e) => setFactoryForm({ ...factoryForm, temperature: parseFloat(e.target.value) })}
+                      className="w-full accent-indigo-600 cursor-pointer h-2 bg-gray-200 dark:bg-gray-700 rounded-lg"
+                    />
+                  </div>
+
+                  <div>
+                    <div className="flex justify-between items-center mb-2">
+                      <label className="text-sm font-semibold text-gray-700 dark:text-gray-300">
+                        Confidence Threshold: <span className="text-indigo-500">{factoryForm.confidence_threshold}</span>
+                      </label>
+                    </div>
+                    <input
+                      type="range"
+                      min="0.1"
+                      max="0.9"
+                      step="0.05"
+                      value={factoryForm.confidence_threshold}
+                      onChange={(e) => setFactoryForm({ ...factoryForm, confidence_threshold: parseFloat(e.target.value) })}
+                      className="w-full accent-indigo-600 cursor-pointer h-2 bg-gray-200 dark:bg-gray-700 rounded-lg"
+                    />
+                  </div>
+                </div>
+
+                <div className="pt-2 flex justify-end">
+                  <button
+                    type="submit"
+                    disabled={savingFactory}
+                    className="inline-flex items-center justify-center px-6 py-2.5 rounded-xl font-semibold text-sm text-white bg-indigo-600 hover:bg-indigo-700 transition-colors shadow-sm disabled:opacity-50 cursor-pointer"
+                  >
+                    {savingFactory ? "Saving Settings..." : "Save Model Settings"}
+                  </button>
+                </div>
+              </form>
+
+              <div className="bg-white dark:bg-[#111] rounded-2xl border border-gray-100 dark:border-gray-800/80 shadow-sm p-6 space-y-4">
+                <h2 className="text-lg font-semibold text-gray-900 dark:text-white mb-2">Knowledge & Training</h2>
+                <p className="text-sm text-gray-500 dark:text-gray-400 mb-4">
+                  Upload PDF, TXT, or CSV files to train your assistant with custom knowledge.
+                </p>
+
+                {uploadMessage && (
+                  <div className={`p-4 rounded-xl text-sm text-center font-medium mb-4 ${
+                    uploadMessage.type === "success" 
+                      ? "bg-emerald-500/10 border border-emerald-500/30 text-emerald-400" 
+                      : "bg-rose-500/10 border border-rose-500/30 text-rose-400"
+                  }`}>
+                    {uploadMessage.text}
+                  </div>
+                )}
+
+                <form onSubmit={handleUploadKnowledge} className="flex flex-col md:flex-row gap-4 items-end">
+                  <div className="flex-1 w-full">
+                    <label className="block text-sm font-semibold text-gray-700 dark:text-gray-300 mb-2">
+                      Upload Training File
+                    </label>
+                    <input
+                      type="file"
+                      accept=".txt,.pdf,.csv"
+                      onChange={(e) => setUploadFile(e.target.files ? e.target.files[0] : null)}
+                      className="w-full px-4 py-2 rounded-xl border border-gray-200 dark:border-gray-700 bg-gray-50 dark:bg-gray-900 text-gray-900 dark:text-white text-sm focus:ring-2 focus:ring-indigo-500 focus:outline-none file:mr-4 file:py-2 file:px-4 file:rounded-full file:border-0 file:text-sm file:font-semibold file:bg-indigo-50 file:text-indigo-600 hover:file:bg-indigo-100"
+                    />
+                  </div>
+                  <button
+                    type="submit"
+                    disabled={!uploadFile || uploading}
+                    className="inline-flex items-center justify-center px-6 py-2.5 h-[42px] rounded-xl font-semibold text-sm text-white bg-indigo-600 hover:bg-indigo-700 transition-colors shadow-sm disabled:opacity-50 cursor-pointer w-full md:w-auto"
+                  >
+                    {uploading ? "Uploading..." : "Upload & Train"}
+                  </button>
+                </form>
+              </div>
 
               <div className="bg-white dark:bg-[#111] rounded-2xl border border-gray-100 dark:border-gray-800/80 shadow-sm p-6 space-y-4">
                 <div className="flex items-center justify-between">

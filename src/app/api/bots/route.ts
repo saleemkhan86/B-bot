@@ -55,6 +55,15 @@ export async function POST(req: NextRequest) {
       return NextResponse.json({ error: 'Website URL is required' }, { status: 400 });
     }
 
+    // Ensure user record exists
+    const { data: userData } = await supabase
+      .from('users')
+      .select('plan')
+      .eq('id', user.id)
+      .maybeSingle();
+
+    const plan = userData?.plan || 'pro';
+
     // Fetch existing bots count for user
     const { data: existingBots, error: countErr } = await supabase
       .from('bots')
@@ -67,12 +76,12 @@ export async function POST(req: NextRequest) {
 
     const botCount = existingBots ? existingBots.length : 0;
     // Guard check: Pro plan allows up to 2 bots, free plan allows 1
-    const maxBotsAllowed = 2; // Pro Plan limit
+    const maxBotsAllowed = plan === 'pro' ? 2 : 1;
 
     if (botCount >= maxBotsAllowed) {
       return NextResponse.json(
         { 
-          error: `Bot limit reached! Your plan allows up to ${maxBotsAllowed} active bots. Please delete an existing bot to create a new one.` 
+          error: `Bot limit reached! Your ${plan} plan allows up to ${maxBotsAllowed} active bots. Please delete an existing bot to create a new one.` 
         }, 
         { status: 403 }
       );

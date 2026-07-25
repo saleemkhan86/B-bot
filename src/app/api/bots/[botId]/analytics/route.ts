@@ -1,5 +1,6 @@
 import { NextRequest, NextResponse } from 'next/server';
 import { createClient } from '@/utils/supabase/server';
+import { supabaseAdmin } from '@/utils/supabase/admin';
 
 export const dynamic = 'force-dynamic';
 
@@ -18,19 +19,19 @@ export async function GET(req: NextRequest, { params }: RouteParams) {
     }
 
     // 1. Total sessions count
-    const { count: totalConversations, error: convErr } = await supabase
+    const { count: totalConversations, error: convErr } = await supabaseAdmin
       .from('chat_sessions')
       .select('*', { count: 'exact', head: true })
       .eq('bot_id', botId);
 
     // 2. Total messages count
-    const { count: totalMessages, error: msgErr } = await supabase
+    const { count: totalMessages, error: msgErr } = await supabaseAdmin
       .from('chat_messages')
       .select('*', { count: 'exact', head: true })
       .eq('bot_id', botId);
 
     // 3. Priority Handoffs count
-    const { count: handoffCount, error: handoffErr } = await supabase
+    const { count: handoffCount, error: handoffErr } = await supabaseAdmin
       .from('chat_sessions')
       .select('*', { count: 'exact', head: true })
       .eq('bot_id', botId)
@@ -41,7 +42,7 @@ export async function GET(req: NextRequest, { params }: RouteParams) {
     }
 
     // 4. Fetch recent chat messages to aggregate message volume over time
-    const { data: recentMessages } = await supabase
+    const { data: recentMessages } = await supabaseAdmin
       .from('chat_messages')
       .select('created_at')
       .eq('bot_id', botId)
