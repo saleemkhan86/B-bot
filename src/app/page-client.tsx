@@ -837,16 +837,14 @@ export default function Dashboard() {
                   <table className="w-full text-left text-sm">
                     <thead className="bg-gray-50 dark:bg-gray-900/60 text-xs font-semibold text-gray-400 uppercase tracking-wider border-b border-gray-100 dark:border-gray-800">
                       <tr>
-                        <th className="py-3.5 px-6">Bot Name</th>
-                        <th className="py-3.5 px-6">Bot ID</th>
-                        <th className="py-3.5 px-6">Status</th>
+                        <th className="py-3.5 px-6">Assistant Name</th>
+                        <th className="py-3.5 px-6">Target Website Knowledge Source</th>
                         <th className="py-3.5 px-6 text-right">Actions</th>
                       </tr>
                     </thead>
                     <tbody className="divide-y divide-gray-100 dark:divide-gray-800/60">
                       {bots.map((b) => {
                         const isActive = b.id === currentBotId;
-                        const isCopied = copiedBotId === b.id;
                         return (
                           <tr key={b.id} className={`hover:bg-gray-50/50 dark:hover:bg-gray-900/30 transition-colors ${isActive ? "bg-indigo-50/30 dark:bg-indigo-500/5" : ""}`}>
                             <td className="py-4 px-6 font-semibold text-gray-900 dark:text-white">
@@ -854,36 +852,18 @@ export default function Dashboard() {
                                 <div className="w-8 h-8 rounded-lg bg-indigo-500/10 flex items-center justify-center text-indigo-500 font-bold">
                                   <Bot className="w-4 h-4" />
                                 </div>
-                                <span>{b.name || "Unnamed Bot"}</span>
+                                <div className="flex flex-col">
+                                  <span>{b.name || "Unnamed Bot"}</span>
+                                  {isActive && (
+                                    <span className="text-[10px] text-emerald-500 font-semibold">Active Selected</span>
+                                  )}
+                                </div>
                               </div>
                             </td>
-                            <td className="py-4 px-6">
-                              <div className="inline-flex items-center space-x-2 bg-gray-100 dark:bg-gray-800 px-2.5 py-1 rounded-lg font-mono text-xs text-gray-600 dark:text-gray-300">
-                                <span className="truncate max-w-[120px]">{b.id}</span>
-                                <button
-                                  type="button"
-                                  onClick={() => {
-                                    navigator.clipboard.writeText(b.id);
-                                    setCopiedBotId(b.id);
-                                    setTimeout(() => setCopiedBotId(null), 2000);
-                                  }}
-                                  className="text-gray-400 hover:text-indigo-500 transition-colors cursor-pointer"
-                                  title="Copy Bot ID"
-                                >
-                                  {isCopied ? <Check className="w-3.5 h-3.5 text-emerald-500" /> : <Copy className="w-3.5 h-3.5" />}
-                                </button>
-                              </div>
-                            </td>
-                            <td className="py-4 px-6">
-                              {isActive ? (
-                                <span className="inline-flex items-center px-2.5 py-1 rounded-full text-xs font-semibold bg-emerald-500/10 text-emerald-500 border border-emerald-500/20">
-                                  ● Active Selected
-                                </span>
-                              ) : (
-                                <span className="inline-flex items-center px-2.5 py-1 rounded-full text-xs font-semibold bg-gray-500/10 text-gray-400 border border-gray-500/20">
-                                  Ready
-                                </span>
-                              )}
+                            <td className="py-4 px-6 text-gray-600 dark:text-gray-300">
+                              <span className="font-mono text-xs bg-gray-100 dark:bg-gray-800 px-2.5 py-1 rounded-lg">
+                                {b.website_url || "No target website specified"}
+                              </span>
                             </td>
                             <td className="py-4 px-6 text-right">
                               <button
@@ -891,7 +871,7 @@ export default function Dashboard() {
                                   setCurrentBotId(b.id);
                                   setActiveTab("settings");
                                 }}
-                                className="inline-flex items-center px-3.5 py-1.5 rounded-lg text-xs font-semibold text-indigo-600 dark:text-indigo-400 bg-indigo-50 dark:bg-indigo-500/10 border border-indigo-500/20 hover:bg-indigo-100 dark:hover:bg-indigo-500/20 transition-colors cursor-pointer"
+                                className="inline-flex items-center px-4 py-2 rounded-xl text-xs font-bold text-white bg-indigo-600 hover:bg-indigo-700 transition-colors shadow-sm cursor-pointer"
                               >
                                 <Settings className="w-3.5 h-3.5 mr-1.5" />
                                 Configure
@@ -905,90 +885,7 @@ export default function Dashboard() {
                 </div>
               </div>
 
-              {factorySaveMessage && (
-                <div className={`p-4 rounded-xl text-sm text-center font-medium ${
-                  factorySaveMessage.type === "success" 
-                    ? "bg-emerald-500/10 border border-emerald-500/30 text-emerald-400" 
-                    : "bg-rose-500/10 border border-rose-500/30 text-rose-400"
-                }`}>
-                  {factorySaveMessage.text}
-                </div>
-              )}
 
-              <form onSubmit={handleSaveFactory} className="bg-white dark:bg-[#111] p-6 md:p-8 rounded-2xl border border-gray-100 dark:border-gray-800/80 shadow-sm space-y-6">
-                
-                {/* Bot Name & Target URL */}
-                <div className="grid grid-cols-1 md:grid-cols-2 gap-6">
-                  <div>
-                    <label className="block text-sm font-semibold text-gray-700 dark:text-gray-300 mb-2">
-                      Assistant Name
-                    </label>
-                    <input
-                      type="text"
-                      required
-                      value={factoryForm.name}
-                      onChange={(e) => setFactoryForm({ ...factoryForm, name: e.target.value })}
-                      className="w-full px-4 py-2.5 rounded-xl border border-gray-200 dark:border-gray-700 bg-gray-50 dark:bg-gray-900 text-gray-900 dark:text-white text-sm focus:ring-2 focus:ring-indigo-500 focus:outline-none"
-                    />
-                  </div>
-                  <div>
-                    <label className="block text-sm font-semibold text-gray-700 dark:text-gray-300 mb-2">
-                      Target Website Knowledge Source
-                    </label>
-                    <input
-                      type="text"
-                      disabled
-                      value={currentBot?.website_url || ""}
-                      className="w-full px-4 py-2.5 rounded-xl border border-gray-200 dark:border-gray-700 bg-gray-100 dark:bg-gray-800/50 text-gray-500 text-sm cursor-not-allowed"
-                    />
-                  </div>
-                </div>
-
-                {/* Custom System Prompt */}
-                <div>
-                  <label className="block text-sm font-semibold text-gray-700 dark:text-gray-300 mb-2">
-                    Custom System Prompt (Instructions)
-                  </label>
-                  <textarea
-                    rows={4}
-                    value={factoryForm.system_prompt}
-                    onChange={(e) => setFactoryForm({ ...factoryForm, system_prompt: e.target.value })}
-                    placeholder="e.g., You are a friendly customer service assistant for ACME Corp..."
-                    className="w-full px-4 py-3 rounded-xl border border-gray-200 dark:border-gray-700 bg-gray-50 dark:bg-gray-900 text-gray-900 dark:text-white text-sm focus:ring-2 focus:ring-indigo-500 focus:outline-none leading-relaxed"
-                  />
-                </div>
-
-                {/* Custom Fallback Response */}
-                <div>
-                  <label className="block text-sm font-semibold text-gray-700 dark:text-gray-300 mb-2">
-                    Custom Fallback Response
-                  </label>
-                  <input
-                    type="text"
-                    value={factoryForm.fallback_response}
-                    onChange={(e) => setFactoryForm({ ...factoryForm, fallback_response: e.target.value })}
-                    placeholder="I'm sorry, I don't have that information."
-                    className="w-full px-4 py-2.5 rounded-xl border border-gray-200 dark:border-gray-700 bg-gray-50 dark:bg-gray-900 text-gray-900 dark:text-white text-sm focus:ring-2 focus:ring-indigo-500 focus:outline-none"
-                  />
-                </div>
-
-                <div className="pt-4 flex justify-end">
-                  <button
-                    type="submit"
-                    disabled={savingFactory}
-                    className="inline-flex items-center justify-center px-6 py-3 rounded-xl font-semibold text-sm text-white bg-indigo-600 hover:bg-indigo-700 focus:ring-2 focus:ring-indigo-500 transition-colors shadow-md shadow-indigo-500/20 disabled:opacity-50 cursor-pointer"
-                  >
-                    {savingFactory ? (
-                      <>
-                        <RefreshCw className="w-4 h-4 mr-2 animate-spin" />
-                        Saving Configuration...
-                      </>
-                    ) : (
-                      "Save Assistant Factory Settings"
-                    )}
-                  </button>
-                </div>
-              </form>
             </div>
           )}
 
@@ -1449,7 +1346,7 @@ export default function Dashboard() {
               </header>
 
               <form onSubmit={handleSaveFactory} className="bg-white dark:bg-[#111] rounded-2xl border border-gray-100 dark:border-gray-800/80 shadow-sm p-6 space-y-6">
-                <h2 className="text-lg font-semibold text-gray-900 dark:text-white mb-4">Advanced Model Settings</h2>
+                <h2 className="text-lg font-semibold text-gray-900 dark:text-white mb-2">Assistant Configuration & Instructions</h2>
                 
                 {factorySaveMessage && (
                   <div className={`p-4 rounded-xl text-sm text-center font-medium ${
@@ -1461,40 +1358,98 @@ export default function Dashboard() {
                   </div>
                 )}
 
+                {/* Assistant Name & Target URL */}
                 <div className="grid grid-cols-1 md:grid-cols-2 gap-6">
                   <div>
-                    <div className="flex justify-between items-center mb-2">
-                      <label className="text-sm font-semibold text-gray-700 dark:text-gray-300">
-                        Temperature (Creativity): <span className="text-indigo-500">{factoryForm.temperature}</span>
-                      </label>
-                      <span className="text-xs text-gray-400">0.0 (Precise) to 1.0 (Creative)</span>
-                    </div>
+                    <label className="block text-sm font-semibold text-gray-700 dark:text-gray-300 mb-2">
+                      Assistant Name
+                    </label>
                     <input
-                      type="range"
-                      min="0.0"
-                      max="1.0"
-                      step="0.05"
-                      value={factoryForm.temperature}
-                      onChange={(e) => setFactoryForm({ ...factoryForm, temperature: parseFloat(e.target.value) })}
-                      className="w-full accent-indigo-600 cursor-pointer h-2 bg-gray-200 dark:bg-gray-700 rounded-lg"
+                      type="text"
+                      required
+                      value={factoryForm.name}
+                      onChange={(e) => setFactoryForm({ ...factoryForm, name: e.target.value })}
+                      className="w-full px-4 py-2.5 rounded-xl border border-gray-200 dark:border-gray-700 bg-gray-50 dark:bg-gray-900 text-gray-900 dark:text-white text-sm focus:ring-2 focus:ring-indigo-500 focus:outline-none"
                     />
                   </div>
-
                   <div>
-                    <div className="flex justify-between items-center mb-2">
-                      <label className="text-sm font-semibold text-gray-700 dark:text-gray-300">
-                        Confidence Threshold: <span className="text-indigo-500">{factoryForm.confidence_threshold}</span>
-                      </label>
-                    </div>
+                    <label className="block text-sm font-semibold text-gray-700 dark:text-gray-300 mb-2">
+                      Target Website Knowledge Source
+                    </label>
                     <input
-                      type="range"
-                      min="0.1"
-                      max="0.9"
-                      step="0.05"
-                      value={factoryForm.confidence_threshold}
-                      onChange={(e) => setFactoryForm({ ...factoryForm, confidence_threshold: parseFloat(e.target.value) })}
-                      className="w-full accent-indigo-600 cursor-pointer h-2 bg-gray-200 dark:bg-gray-700 rounded-lg"
+                      type="text"
+                      disabled
+                      value={currentBot?.website_url || ""}
+                      className="w-full px-4 py-2.5 rounded-xl border border-gray-200 dark:border-gray-700 bg-gray-100 dark:bg-gray-800/50 text-gray-500 text-sm cursor-not-allowed"
                     />
+                  </div>
+                </div>
+
+                {/* Custom System Prompt */}
+                <div>
+                  <label className="block text-sm font-semibold text-gray-700 dark:text-gray-300 mb-2">
+                    Custom System Prompt (Instructions)
+                  </label>
+                  <textarea
+                    rows={4}
+                    value={factoryForm.system_prompt}
+                    onChange={(e) => setFactoryForm({ ...factoryForm, system_prompt: e.target.value })}
+                    placeholder="e.g., You are a friendly customer service assistant for ACME Corp..."
+                    className="w-full px-4 py-3 rounded-xl border border-gray-200 dark:border-gray-700 bg-gray-50 dark:bg-gray-900 text-gray-900 dark:text-white text-sm focus:ring-2 focus:ring-indigo-500 focus:outline-none leading-relaxed"
+                  />
+                </div>
+
+                {/* Custom Fallback Response */}
+                <div>
+                  <label className="block text-sm font-semibold text-gray-700 dark:text-gray-300 mb-2">
+                    Custom Fallback Response
+                  </label>
+                  <input
+                    type="text"
+                    value={factoryForm.fallback_response}
+                    onChange={(e) => setFactoryForm({ ...factoryForm, fallback_response: e.target.value })}
+                    placeholder="I'm sorry, I don't have that information."
+                    className="w-full px-4 py-2.5 rounded-xl border border-gray-200 dark:border-gray-700 bg-gray-50 dark:bg-gray-900 text-gray-900 dark:text-white text-sm focus:ring-2 focus:ring-indigo-500 focus:outline-none"
+                  />
+                </div>
+
+                <div className="pt-2 border-t border-gray-100 dark:border-gray-800/80">
+                  <h3 className="text-sm font-semibold text-gray-900 dark:text-white mb-4">Advanced Model Parameters</h3>
+                  <div className="grid grid-cols-1 md:grid-cols-2 gap-6">
+                    <div>
+                      <div className="flex justify-between items-center mb-2">
+                        <label className="text-sm font-semibold text-gray-700 dark:text-gray-300">
+                          Temperature (Creativity): <span className="text-indigo-500">{factoryForm.temperature}</span>
+                        </label>
+                        <span className="text-xs text-gray-400">0.0 (Precise) to 1.0 (Creative)</span>
+                      </div>
+                      <input
+                        type="range"
+                        min="0.0"
+                        max="1.0"
+                        step="0.05"
+                        value={factoryForm.temperature}
+                        onChange={(e) => setFactoryForm({ ...factoryForm, temperature: parseFloat(e.target.value) })}
+                        className="w-full accent-indigo-600 cursor-pointer h-2 bg-gray-200 dark:bg-gray-700 rounded-lg"
+                      />
+                    </div>
+
+                    <div>
+                      <div className="flex justify-between items-center mb-2">
+                        <label className="text-sm font-semibold text-gray-700 dark:text-gray-300">
+                          Confidence Threshold: <span className="text-indigo-500">{factoryForm.confidence_threshold}</span>
+                        </label>
+                      </div>
+                      <input
+                        type="range"
+                        min="0.1"
+                        max="0.9"
+                        step="0.05"
+                        value={factoryForm.confidence_threshold}
+                        onChange={(e) => setFactoryForm({ ...factoryForm, confidence_threshold: parseFloat(e.target.value) })}
+                        className="w-full accent-indigo-600 cursor-pointer h-2 bg-gray-200 dark:bg-gray-700 rounded-lg"
+                      />
+                    </div>
                   </div>
                 </div>
 
@@ -1504,7 +1459,7 @@ export default function Dashboard() {
                     disabled={savingFactory}
                     className="inline-flex items-center justify-center px-6 py-2.5 rounded-xl font-semibold text-sm text-white bg-indigo-600 hover:bg-indigo-700 transition-colors shadow-sm disabled:opacity-50 cursor-pointer"
                   >
-                    {savingFactory ? "Saving Settings..." : "Save Model Settings"}
+                    {savingFactory ? "Saving Instructions..." : "Save Configuration & Instructions"}
                   </button>
                 </div>
               </form>
@@ -1549,10 +1504,13 @@ export default function Dashboard() {
 
               <div className="bg-white dark:bg-[#111] rounded-2xl border border-gray-100 dark:border-gray-800/80 shadow-sm p-6 space-y-4">
                 <div className="flex items-center justify-between">
-                  <h2 className="text-lg font-semibold text-gray-900 dark:text-white">HTML Embed Code</h2>
+                  <div>
+                    <h2 className="text-lg font-semibold text-gray-900 dark:text-white">HTML Script Embed Code</h2>
+                    <p className="text-xs text-gray-500 dark:text-gray-400 mt-0.5">Paste this snippet into your HTML right before the closing &lt;/body&gt; tag.</p>
+                  </div>
                   <button
                     onClick={() => {
-                      const snippet = `<script src="${window.location.origin}/api/widget" data-bot-id="${currentBotId || 'YOUR_BOT_ID'}" async defer></script>`;
+                      const snippet = `<script>\n  window.BBotConfig = { botId: "${currentBotId || 'YOUR_BOT_ID'}" };\n</script>\n<script src="https://fawzbot11.netlify.app/widget.js" async></script>`;
                       navigator.clipboard.writeText(snippet);
                       setCopiedCode(true);
                       setTimeout(() => setCopiedCode(false), 2000);
@@ -1563,9 +1521,12 @@ export default function Dashboard() {
                     {copiedCode ? "Copied!" : "Copy Script"}
                   </button>
                 </div>
-                <div className="p-4 bg-slate-900 rounded-xl font-mono text-xs text-emerald-400 overflow-x-auto">
+                <div className="p-4 bg-slate-900 rounded-xl font-mono text-xs text-emerald-400 overflow-x-auto whitespace-pre">
                   <code>
-                    &lt;script src=&quot;{typeof window !== "undefined" ? window.location.origin : ""}/api/widget&quot; data-bot-id=&quot;{currentBotId || "YOUR_BOT_ID"}&quot; async defer&gt;&lt;/script&gt;
+{`<script>
+  window.BBotConfig = { botId: "${currentBotId || 'YOUR_BOT_ID'}" };
+</script>
+<script src="https://fawzbot11.netlify.app/widget.js" async></script>`}
                   </code>
                 </div>
               </div>
