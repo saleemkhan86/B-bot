@@ -13,6 +13,7 @@ interface BotConfig {
   name: string;
   primary_color: string;
   bubble_color: string;
+  container_background?: string;
   logo_url?: string | null;
   launcher_style: string;
   remove_branding: boolean;
@@ -59,6 +60,7 @@ export default function EmbedPageClient({ botId }: { botId: string }) {
     name: 'B.bot Assistant',
     primary_color: '#6366f1',
     bubble_color: '#f3f4f6',
+    container_background: '#ffffff',
     logo_url: null,
     launcher_style: 'chat-bubble',
     remove_branding: false,
@@ -215,6 +217,7 @@ export default function EmbedPageClient({ botId }: { botId: string }) {
 
   const primaryColor = config.primary_color || '#6366f1';
   const bubbleColor = config.bubble_color || '#f3f4f6';
+  const containerBackground = config.container_background || '#ffffff';
 
   return (
     <>
@@ -334,7 +337,7 @@ export default function EmbedPageClient({ botId }: { botId: string }) {
           display: flex;
           flex-direction: column;
           gap: 12px;
-          background: #f8fafc;
+          background: ${containerBackground};
           scroll-behavior: smooth;
         }
 
@@ -502,7 +505,16 @@ export default function EmbedPageClient({ botId }: { botId: string }) {
         </div>
 
         {!config.remove_branding && (
-          <div className="bb-branding">⚡ Powered by B.bot</div>
+          <div className="bb-branding">
+            <a
+              href="https://fawzbot11.netlify.app/"
+              target="_blank"
+              rel="noopener noreferrer"
+              style={{ color: '#94a3b8', textDecoration: 'none', fontSize: '11px' }}
+            >
+              Powered by B.bot
+            </a>
+          </div>
         )}
 
         <div id="bb-input-tray">

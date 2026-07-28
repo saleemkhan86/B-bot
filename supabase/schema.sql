@@ -29,6 +29,7 @@ CREATE TABLE IF NOT EXISTS public.bots (
     fallback_response TEXT DEFAULT 'I''m sorry, I don''t have that information.' NOT NULL,
     primary_color TEXT DEFAULT '#6366f1' NOT NULL,
     bubble_color TEXT DEFAULT '#f3f4f6' NOT NULL,
+    container_background TEXT DEFAULT '#ffffff' NOT NULL,
     logo_url TEXT,
     launcher_style TEXT DEFAULT 'chat-bubble' NOT NULL,
     remove_branding BOOLEAN DEFAULT false NOT NULL,

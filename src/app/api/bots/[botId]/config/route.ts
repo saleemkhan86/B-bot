@@ -14,7 +14,7 @@ export async function GET(req: NextRequest, { params }: RouteParams) {
 
     const { data: bot, error } = await supabase
       .from('bots')
-      .select('name, primary_color, bubble_color, logo_url, launcher_style, remove_branding')
+      .select('name, primary_color, bubble_color, container_background, logo_url, launcher_style, remove_branding')
       .eq('id', botId)
       .single();
 
@@ -23,6 +23,7 @@ export async function GET(req: NextRequest, { params }: RouteParams) {
         name: 'B.bot Assistant',
         primary_color: '#6366f1',
         bubble_color: '#f3f4f6',
+        container_background: '#ffffff',
         logo_url: null,
         launcher_style: 'chat-bubble',
         remove_branding: false,

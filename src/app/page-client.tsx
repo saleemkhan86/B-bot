@@ -53,6 +53,7 @@ interface BotRecord {
   fallback_response?: string;
   primary_color?: string;
   bubble_color?: string;
+  container_background?: string;
   logo_url?: string;
   launcher_style?: string;
   remove_branding?: boolean;
@@ -129,10 +130,17 @@ export default function Dashboard() {
   const [deleteConfirmInput, setDeleteConfirmInput] = useState("");
   const [deletingBot, setDeletingBot] = useState(false);
 
+  // Copy Bot ID feedback state
+  const [copiedBotId, setCopiedBotId] = useState<string | null>(null);
+
+  // Design Tab Live Preview Toggle State
+  const [previewIsOpen, setPreviewIsOpen] = useState(true);
+
   // Design Tab State (Module 3)
   const [designForm, setDesignForm] = useState({
     primary_color: "#6366f1",
     bubble_color: "#f3f4f6",
+    container_background: "#ffffff",
     logo_url: "",
     launcher_style: "chat-bubble",
     remove_branding: false,
@@ -239,6 +247,7 @@ export default function Dashboard() {
         setDesignForm({
           primary_color: b.primary_color || "#6366f1",
           bubble_color: b.bubble_color || "#f3f4f6",
+          container_background: b.container_background || "#ffffff",
           logo_url: b.logo_url || "",
           launcher_style: b.launcher_style || "chat-bubble",
           remove_branding: Boolean(b.remove_branding),
@@ -789,22 +798,112 @@ export default function Dashboard() {
           {/* MODULE 2: ASSISTANT CONFIGURATION TAB (Factory Settings)         */}
           {/* ================================================================= */}
           {activeTab === "factory" && (
-            <div className="p-6 md:p-8 max-w-5xl mx-auto space-y-8">
+            <div className="p-6 md:p-8 max-w-6xl mx-auto space-y-8">
               <header className="flex flex-col md:flex-row md:items-center justify-between gap-4">
                 <div>
-                  <h1 className="text-2xl font-bold text-gray-900 dark:text-white">Assistant Configuration</h1>
+                  <h1 className="text-2xl font-bold text-gray-900 dark:text-white">Assistant Factory</h1>
                   <p className="text-gray-500 dark:text-gray-400 mt-1 text-sm">
-                    Fine-tune AI model parameters, custom instructions, and safety fallbacks.
+                    Manage all your AI assistants, copy bot IDs, or configure instructions.
                   </p>
                 </div>
-                <button
-                  onClick={() => setShowDeleteModal(true)}
-                  className="inline-flex items-center px-4 py-2.5 rounded-xl text-sm font-semibold text-rose-600 dark:text-rose-400 bg-rose-500/10 border border-rose-500/20 hover:bg-rose-500/20 transition-colors cursor-pointer"
-                >
-                  <Trash2 className="w-4 h-4 mr-2" />
-                  Delete Assistant
-                </button>
+                <div className="flex items-center gap-3">
+                  <button
+                    onClick={() => setShowCreateModal(true)}
+                    className="inline-flex items-center px-4 py-2.5 rounded-xl text-sm font-semibold text-white bg-indigo-600 hover:bg-indigo-700 transition-colors shadow-sm cursor-pointer"
+                  >
+                    <Plus className="w-4 h-4 mr-2" />
+                    + Create New Bot (Max {isProPlan ? 2 : 1})
+                  </button>
+                  <button
+                    onClick={() => setShowDeleteModal(true)}
+                    className="inline-flex items-center px-4 py-2.5 rounded-xl text-sm font-semibold text-rose-600 dark:text-rose-400 bg-rose-500/10 border border-rose-500/20 hover:bg-rose-500/20 transition-colors cursor-pointer"
+                  >
+                    <Trash2 className="w-4 h-4 mr-2" />
+                    Delete Assistant
+                  </button>
+                </div>
               </header>
+
+              {/* Multi-Bot Management Table View */}
+              <div className="bg-white dark:bg-[#111] rounded-2xl border border-gray-100 dark:border-gray-800/80 shadow-sm overflow-hidden">
+                <div className="p-5 border-b border-gray-100 dark:border-gray-800/80 flex items-center justify-between">
+                  <h2 className="text-lg font-semibold text-gray-900 dark:text-white flex items-center gap-2">
+                    <Bot className="w-5 h-5 text-indigo-500" />
+                    Your AI Assistants ({bots.length} / {isProPlan ? 2 : 1})
+                  </h2>
+                </div>
+
+                <div className="overflow-x-auto">
+                  <table className="w-full text-left text-sm">
+                    <thead className="bg-gray-50 dark:bg-gray-900/60 text-xs font-semibold text-gray-400 uppercase tracking-wider border-b border-gray-100 dark:border-gray-800">
+                      <tr>
+                        <th className="py-3.5 px-6">Bot Name</th>
+                        <th className="py-3.5 px-6">Bot ID</th>
+                        <th className="py-3.5 px-6">Status</th>
+                        <th className="py-3.5 px-6 text-right">Actions</th>
+                      </tr>
+                    </thead>
+                    <tbody className="divide-y divide-gray-100 dark:divide-gray-800/60">
+                      {bots.map((b) => {
+                        const isActive = b.id === currentBotId;
+                        const isCopied = copiedBotId === b.id;
+                        return (
+                          <tr key={b.id} className={`hover:bg-gray-50/50 dark:hover:bg-gray-900/30 transition-colors ${isActive ? "bg-indigo-50/30 dark:bg-indigo-500/5" : ""}`}>
+                            <td className="py-4 px-6 font-semibold text-gray-900 dark:text-white">
+                              <div className="flex items-center space-x-3">
+                                <div className="w-8 h-8 rounded-lg bg-indigo-500/10 flex items-center justify-center text-indigo-500 font-bold">
+                                  <Bot className="w-4 h-4" />
+                                </div>
+                                <span>{b.name || "Unnamed Bot"}</span>
+                              </div>
+                            </td>
+                            <td className="py-4 px-6">
+                              <div className="inline-flex items-center space-x-2 bg-gray-100 dark:bg-gray-800 px-2.5 py-1 rounded-lg font-mono text-xs text-gray-600 dark:text-gray-300">
+                                <span className="truncate max-w-[120px]">{b.id}</span>
+                                <button
+                                  type="button"
+                                  onClick={() => {
+                                    navigator.clipboard.writeText(b.id);
+                                    setCopiedBotId(b.id);
+                                    setTimeout(() => setCopiedBotId(null), 2000);
+                                  }}
+                                  className="text-gray-400 hover:text-indigo-500 transition-colors cursor-pointer"
+                                  title="Copy Bot ID"
+                                >
+                                  {isCopied ? <Check className="w-3.5 h-3.5 text-emerald-500" /> : <Copy className="w-3.5 h-3.5" />}
+                                </button>
+                              </div>
+                            </td>
+                            <td className="py-4 px-6">
+                              {isActive ? (
+                                <span className="inline-flex items-center px-2.5 py-1 rounded-full text-xs font-semibold bg-emerald-500/10 text-emerald-500 border border-emerald-500/20">
+                                  ● Active Selected
+                                </span>
+                              ) : (
+                                <span className="inline-flex items-center px-2.5 py-1 rounded-full text-xs font-semibold bg-gray-500/10 text-gray-400 border border-gray-500/20">
+                                  Ready
+                                </span>
+                              )}
+                            </td>
+                            <td className="py-4 px-6 text-right">
+                              <button
+                                onClick={() => {
+                                  setCurrentBotId(b.id);
+                                  setActiveTab("settings");
+                                }}
+                                className="inline-flex items-center px-3.5 py-1.5 rounded-lg text-xs font-semibold text-indigo-600 dark:text-indigo-400 bg-indigo-50 dark:bg-indigo-500/10 border border-indigo-500/20 hover:bg-indigo-100 dark:hover:bg-indigo-500/20 transition-colors cursor-pointer"
+                              >
+                                <Settings className="w-3.5 h-3.5 mr-1.5" />
+                                Configure
+                              </button>
+                            </td>
+                          </tr>
+                        );
+                      })}
+                    </tbody>
+                  </table>
+                </div>
+              </div>
 
               {factorySaveMessage && (
                 <div className={`p-4 rounded-xl text-sm text-center font-medium ${
@@ -962,6 +1061,27 @@ export default function Dashboard() {
                     </div>
                   </div>
 
+                  {/* Chat Window Background Color Picker */}
+                  <div>
+                    <label className="block text-sm font-semibold text-gray-700 dark:text-gray-300 mb-2">
+                      Chat Window Background (HEX)
+                    </label>
+                    <div className="flex items-center gap-3">
+                      <input
+                        type="color"
+                        value={designForm.container_background}
+                        onChange={(e) => setDesignForm({ ...designForm, container_background: e.target.value })}
+                        className="w-12 h-12 rounded-xl border-none cursor-pointer bg-transparent"
+                      />
+                      <input
+                        type="text"
+                        value={designForm.container_background}
+                        onChange={(e) => setDesignForm({ ...designForm, container_background: e.target.value })}
+                        className="flex-1 px-4 py-2.5 rounded-xl border border-gray-200 dark:border-gray-700 bg-gray-50 dark:bg-gray-900 text-gray-900 dark:text-white text-sm font-mono focus:ring-2 focus:ring-indigo-500 focus:outline-none"
+                      />
+                    </div>
+                  </div>
+
                   {/* Logo / Avatar URL */}
                   <div>
                     <label className="block text-sm font-semibold text-gray-700 dark:text-gray-300 mb-2">
@@ -1044,83 +1164,125 @@ export default function Dashboard() {
 
                 {/* Real-time Live Preview Widget */}
                 <div className="lg:col-span-5 flex flex-col items-center">
-                  <div className="w-full bg-white dark:bg-[#111] p-4 rounded-2xl border border-gray-100 dark:border-gray-800/80 shadow-lg">
+                  <div className="w-full bg-white dark:bg-[#111] p-4 rounded-2xl border border-gray-100 dark:border-gray-800/80 shadow-lg min-h-[540px] flex flex-col justify-between">
                     <div className="text-xs font-semibold uppercase tracking-wider text-gray-400 mb-3 text-center flex items-center justify-center gap-2">
                       <Sparkles className="w-3.5 h-3.5 text-indigo-500" />
                       Live Widget Visual Preview
                     </div>
 
-                    {/* Simulated Widget Window */}
-                    <div className="w-full rounded-2xl overflow-hidden border border-gray-200 dark:border-gray-800 shadow-xl bg-slate-50 flex flex-col h-[480px]">
-                      {/* Header */}
-                      <div
-                        style={{ backgroundColor: designForm.primary_color }}
-                        className="p-4 text-white font-semibold flex items-center justify-between transition-colors duration-200"
-                      >
-                        <div className="flex items-center space-x-3">
-                          {designForm.logo_url ? (
-                            <img src={designForm.logo_url} alt="Avatar" className="w-7 h-7 rounded-full object-cover border border-white/50" />
-                          ) : (
-                            <div className="w-2.5 h-2.5 rounded-full bg-emerald-400 border border-white" />
-                          )}
-                          <span className="text-sm font-semibold">{currentBot?.name || "B.bot Assistant"}</span>
-                        </div>
-                        <X className="w-4 h-4 opacity-75" />
-                      </div>
-
-                      {/* Messages area */}
-                      <div className="flex-1 p-4 space-y-3 overflow-y-auto bg-slate-100">
-                        <div className="flex justify-start">
-                          <div
-                            style={{ backgroundColor: designForm.bubble_color }}
-                            className="max-w-[80%] p-3 rounded-2xl rounded-bl-xs text-xs text-gray-800 shadow-sm border border-black/5"
-                          >
-                            Hello! How can I assist you today?
-                          </div>
-                        </div>
-
-                        <div className="flex justify-end">
-                          <div
-                            style={{ backgroundColor: designForm.primary_color }}
-                            className="max-w-[80%] p-3 rounded-2xl rounded-br-xs text-xs text-white shadow-sm"
-                          >
-                            Can I see your documentation and pricing?
-                          </div>
-                        </div>
-
-                        <div className="flex justify-start">
-                          <div
-                            style={{ backgroundColor: designForm.bubble_color }}
-                            className="max-w-[80%] p-3 rounded-2xl rounded-bl-xs text-xs text-gray-800 shadow-sm border border-black/5"
-                          >
-                            Of course! All plans include full AI features and Supabase integration.
-                          </div>
-                        </div>
-                      </div>
-
-                      {/* Branding Footer */}
-                      {!designForm.remove_branding && (
-                        <div className="text-[10px] text-center text-gray-400 py-1 bg-white border-t border-gray-100 font-medium">
-                          ⚡ Powered by B.bot
-                        </div>
-                      )}
-
-                      {/* Input Tray */}
-                      <div className="p-3 bg-white border-t border-gray-200 flex gap-2 items-center">
-                        <input
-                          type="text"
-                          disabled
-                          placeholder="Type a message..."
-                          className="flex-1 bg-slate-100 text-xs px-3 py-2 rounded-full outline-none"
-                        />
-                        <button
+                    {previewIsOpen ? (
+                      /* Simulated Widget Window */
+                      <div className="w-full rounded-2xl overflow-hidden border border-gray-200 dark:border-gray-800 shadow-xl flex flex-col h-[480px]">
+                        {/* Header */}
+                        <div
                           style={{ backgroundColor: designForm.primary_color }}
-                          className="w-8 h-8 rounded-full text-white flex items-center justify-center shadow-md"
+                          className="p-4 text-white font-semibold flex items-center justify-between transition-colors duration-200"
                         >
-                          <SendIcon className="w-3.5 h-3.5" />
+                          <div className="flex items-center space-x-3">
+                            {designForm.logo_url ? (
+                              <img src={designForm.logo_url} alt="Avatar" className="w-7 h-7 rounded-full object-cover border border-white/50" />
+                            ) : (
+                              <div className="w-2.5 h-2.5 rounded-full bg-emerald-400 border border-white" />
+                            )}
+                            <span className="text-sm font-semibold">{currentBot?.name || "B.bot Assistant"}</span>
+                          </div>
+                          <button
+                            type="button"
+                            onClick={() => setPreviewIsOpen(false)}
+                            className="p-1 rounded-full hover:bg-white/20 transition-colors cursor-pointer"
+                            title="Close Preview Window"
+                          >
+                            <X className="w-4 h-4 text-white opacity-90" />
+                          </button>
+                        </div>
+
+                        {/* Messages area with custom window background */}
+                        <div
+                          style={{ backgroundColor: designForm.container_background || "#ffffff" }}
+                          className="flex-1 p-4 space-y-3 overflow-y-auto"
+                        >
+                          <div className="flex justify-start">
+                            <div
+                              style={{ backgroundColor: designForm.bubble_color }}
+                              className="max-w-[80%] p-3 rounded-2xl rounded-bl-xs text-xs text-gray-800 shadow-sm border border-black/5"
+                            >
+                              Hello! How can I assist you today?
+                            </div>
+                          </div>
+
+                          <div className="flex justify-end">
+                            <div
+                              style={{ backgroundColor: designForm.primary_color }}
+                              className="max-w-[80%] p-3 rounded-2xl rounded-br-xs text-xs text-white shadow-sm"
+                            >
+                              Can I see your documentation and pricing?
+                            </div>
+                          </div>
+
+                          <div className="flex justify-start">
+                            <div
+                              style={{ backgroundColor: designForm.bubble_color }}
+                              className="max-w-[80%] p-3 rounded-2xl rounded-bl-xs text-xs text-gray-800 shadow-sm border border-black/5"
+                            >
+                              Of course! All plans include full AI features and Supabase integration.
+                            </div>
+                          </div>
+                        </div>
+
+                        {/* Branding Footer */}
+                        {!designForm.remove_branding && (
+                          <div className="text-[11px] text-center text-gray-400 py-1 bg-white border-t border-gray-100 font-medium">
+                            <a
+                              href="https://fawzbot11.netlify.app/"
+                              target="_blank"
+                              rel="noopener noreferrer"
+                              className="text-slate-400 hover:underline"
+                              style={{ color: "#94a3b8", textDecoration: "none", fontSize: "11px" }}
+                            >
+                              Powered by B.bot
+                            </a>
+                          </div>
+                        )}
+
+                        {/* Input Tray */}
+                        <div className="p-3 bg-white border-t border-gray-200 flex gap-2 items-center">
+                          <input
+                            type="text"
+                            disabled
+                            placeholder="Type a message..."
+                            className="flex-1 bg-slate-100 text-xs px-3 py-2 rounded-full outline-none"
+                          />
+                          <button
+                            style={{ backgroundColor: designForm.primary_color }}
+                            className="w-8 h-8 rounded-full text-white flex items-center justify-center shadow-md"
+                          >
+                            <SendIcon className="w-3.5 h-3.5" />
+                          </button>
+                        </div>
+                      </div>
+                    ) : (
+                      /* Closed State - Floating Launcher Icon */
+                      <div className="h-[480px] w-full flex flex-col items-center justify-center bg-gray-50 dark:bg-gray-900/40 rounded-2xl border border-dashed border-gray-200 dark:border-gray-800 p-6 relative">
+                        <p className="text-xs text-gray-400 mb-6 text-center font-medium">
+                          Chat window is collapsed. Click launcher button below to open preview.
+                        </p>
+                        <button
+                          type="button"
+                          onClick={() => setPreviewIsOpen(true)}
+                          style={{ backgroundColor: designForm.primary_color }}
+                          className="w-14 h-14 rounded-full text-white flex items-center justify-center shadow-xl hover:scale-105 transition-transform cursor-pointer"
+                          title="Click to open widget preview"
+                        >
+                          {designForm.launcher_style === "sparkles" ? (
+                            <Sparkles className="w-6 h-6 text-white" />
+                          ) : designForm.launcher_style === "bot-head" ? (
+                            <Bot className="w-6 h-6 text-white" />
+                          ) : (
+                            <MessageSquare className="w-6 h-6 text-white" />
+                          )}
                         </button>
                       </div>
-                    </div>
+                    )}
                   </div>
                 </div>
               </div>

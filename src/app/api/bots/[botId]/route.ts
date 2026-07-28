@@ -60,10 +60,18 @@ export async function PATCH(req: NextRequest, { params }: RouteParams) {
       'fallback_response',
       'primary_color',
       'bubble_color',
+      'container_background',
       'logo_url',
       'launcher_style',
       'remove_branding'
     ];
+
+    if (body.container_color !== undefined && body.container_background === undefined) {
+      body.container_background = body.container_color;
+    }
+    if (body.bg_color !== undefined && body.container_background === undefined) {
+      body.container_background = body.bg_color;
+    }
 
     for (const key of allowedFields) {
       if (body[key] !== undefined) {
