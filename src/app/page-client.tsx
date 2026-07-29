@@ -838,6 +838,8 @@ export default function Dashboard() {
                     <thead className="bg-gray-50 dark:bg-gray-900/60 text-xs font-semibold text-gray-400 uppercase tracking-wider border-b border-gray-100 dark:border-gray-800">
                       <tr>
                         <th className="py-3.5 px-6">Assistant Name</th>
+                        <th className="py-3.5 px-6">Bot ID</th>
+                        <th className="py-3.5 px-6">Status / Synced</th>
                         <th className="py-3.5 px-6">Target Website Knowledge Source</th>
                         <th className="py-3.5 px-6 text-right">Actions</th>
                       </tr>
@@ -845,6 +847,9 @@ export default function Dashboard() {
                     <tbody className="divide-y divide-gray-100 dark:divide-gray-800/60">
                       {bots.map((b) => {
                         const isActive = b.id === currentBotId;
+                        const isCopied = copiedBotId === b.id;
+                        const isSynced = b.system_prompt && b.system_prompt.trim().length > 0;
+                        const truncatedId = `${b.id.slice(0, 6)}...${b.id.slice(-4)}`;
                         return (
                           <tr key={b.id} className={`hover:bg-gray-50/50 dark:hover:bg-gray-900/30 transition-colors ${isActive ? "bg-indigo-50/30 dark:bg-indigo-500/5" : ""}`}>
                             <td className="py-4 px-6 font-semibold text-gray-900 dark:text-white">
@@ -860,10 +865,42 @@ export default function Dashboard() {
                                 </div>
                               </div>
                             </td>
-                            <td className="py-4 px-6 text-gray-600 dark:text-gray-300">
-                              <span className="font-mono text-xs bg-gray-100 dark:bg-gray-800 px-2.5 py-1 rounded-lg">
-                                {b.website_url || "No target website specified"}
-                              </span>
+                            <td className="py-4 px-6 text-gray-600 dark:text-gray-300 font-mono text-xs">
+                              <div className="flex items-center space-x-2">
+                                <span>{truncatedId}</span>
+                                <button
+                                  type="button"
+                                  onClick={() => {
+                                    navigator.clipboard.writeText(b.id);
+                                    setCopiedBotId(b.id);
+                                    setTimeout(() => setCopiedBotId(null), 2000);
+                                  }}
+                                  className="text-gray-400 hover:text-indigo-500 transition-colors cursor-pointer"
+                                  title="Copy Bot ID"
+                                >
+                                  {isCopied ? (
+                                    <span className="text-[10px] text-emerald-500 font-semibold flex items-center gap-0.5">
+                                      <Check className="w-3 h-3" /> Copied!
+                                    </span>
+                                  ) : (
+                                    <Copy className="w-3.5 h-3.5" />
+                                  )}
+                                </button>
+                              </div>
+                            </td>
+                            <td className="py-4 px-6">
+                              {isSynced ? (
+                                <span className="inline-flex items-center px-2.5 py-1 rounded-full text-xs font-semibold bg-emerald-500/10 text-emerald-500 border border-emerald-500/20">
+                                  ● Synced
+                                </span>
+                              ) : (
+                                <span className="inline-flex items-center px-2.5 py-1 rounded-full text-xs font-semibold bg-amber-500/10 text-amber-500 border border-amber-500/20">
+                                  ● Configuring
+                                </span>
+                              )}
+                            </td>
+                            <td className="py-4 px-6 text-gray-600 dark:text-gray-300 font-mono text-xs">
+                              {b.website_url || "No target website specified"}
                             </td>
                             <td className="py-4 px-6 text-right">
                               <button
