@@ -1,5 +1,6 @@
 import { NextResponse, NextRequest } from 'next/server';
 import { createClient } from '@/utils/supabase/server';
+import { supabaseAdmin } from '@/utils/supabase/admin';
 
 export const dynamic = 'force-dynamic';
 
@@ -187,42 +188,46 @@ export async function POST(request: NextRequest) {
     const supabase = await createClient();
 
     // ── Log-only Flow (Direct message logging from widgets/external) ─────────
+    // Uses supabaseAdmin to bypass RLS — widget requests have no user auth context.
     if (sender && (sender === 'user' || sender === 'bot')) {
       try {
-        const { error: sessionUpsertError } = await supabase
+        const now = new Date().toISOString();
+
+        const { error: sessionUpsertError } = await supabaseAdmin
           .from('chat_sessions')
           .upsert(
             {
               id: session_id,
               bot_id: bot_id,
               visitor_identifier: 'widget_visitor',
-              last_message_at: new Date().toISOString()
+              last_message_at: now,
             },
             { onConflict: 'id' }
           );
 
         if (sessionUpsertError) {
-          console.error('Chat API (log-only): Session upsert error:', sessionUpsertError);
+          console.error('Chat API (log-only): Session upsert error:', sessionUpsertError.message);
         }
 
-        const { error: insertError } = await supabase
+        const { error: insertError } = await supabaseAdmin
           .from('chat_messages')
           .insert({
-            sender: sender,
-            message_text: message_text,
             session_id: session_id,
             bot_id: bot_id,
+            sender: sender,
+            message_text: message_text,
+            created_at: now,
           });
 
         if (insertError) {
-          console.error('Chat API (log-only): Message insert error:', insertError);
+          console.error('Chat API (log-only): Message insert error:', insertError.message);
           return NextResponse.json({ error: insertError.message }, { status: 500, headers: corsHeaders });
         }
 
         return NextResponse.json({ success: true }, { headers: corsHeaders });
       } catch (err: any) {
         console.error('Chat API (log-only): Exception:', err);
-        return NextResponse.json({ error: err.message || err }, { status: 500, headers: corsHeaders });
+        return NextResponse.json({ error: err.message || String(err) }, { status: 500, headers: corsHeaders });
       }
     }
 

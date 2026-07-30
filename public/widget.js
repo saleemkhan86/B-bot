@@ -82,12 +82,48 @@
     'transition: transform 0.2s cubic-bezier(0.175,0.885,0.32,1.275), box-shadow 0.2s ease;'
   ].join('\n');
 
-  // Simple chat SVG icon inside the launcher
-  launcher.innerHTML = [
-    '<svg width="28" height="28" viewBox="0 0 24 24" fill="none" stroke="white" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">',
-    '  <path d="M21 15a2 2 0 0 1-2 2H7l-4 4V5a2 2 0 0 1 2-2h14a2 2 0 0 1 2 2z"></path>',
-    '</svg>'
-  ].join('\n');
+  // ── Launcher Icon SVG presets ────────────────────────────────────────────
+  var ICONS = {
+    message: [
+      '<svg width="28" height="28" viewBox="0 0 24 24" fill="none" stroke="white" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">',
+      '  <path d="M21 15a2 2 0 0 1-2 2H7l-4 4V5a2 2 0 0 1 2-2h14a2 2 0 0 1 2 2z"></path>',
+      '</svg>'
+    ].join(''),
+    spark: [
+      '<svg width="28" height="28" viewBox="0 0 24 24" fill="none" stroke="white" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">',
+      '  <path d="M13 2L3 14h9l-1 8 10-12h-9l1-8z"></path>',
+      '</svg>'
+    ].join(''),
+    robot: [
+      '<svg width="28" height="28" viewBox="0 0 24 24" fill="none" stroke="white" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">',
+      '  <rect x="3" y="11" width="18" height="11" rx="2" ry="2"></rect>',
+      '  <path d="M7 11V7a5 5 0 0 1 10 0v4"></path>',
+      '  <circle cx="9" cy="16" r="1" fill="white"></circle>',
+      '  <circle cx="15" cy="16" r="1" fill="white"></circle>',
+      '  <path d="M12 2v2"></path>',
+      '</svg>'
+    ].join('')
+  };
+
+  function setLauncherIcon(iconStyle, logoUrl) {
+    if (logoUrl) {
+      var img = document.createElement('img');
+      img.src = logoUrl;
+      img.alt = 'Bot logo';
+      img.style.cssText = 'width: 36px; height: 36px; border-radius: 50%; object-fit: cover;';
+      launcher.innerHTML = '';
+      launcher.appendChild(img);
+    } else if (iconStyle === 'spark') {
+      launcher.innerHTML = ICONS.spark;
+    } else if (iconStyle === 'robot') {
+      launcher.innerHTML = ICONS.robot;
+    } else {
+      launcher.innerHTML = ICONS.message;
+    }
+  }
+
+  // Default icon (message bubble) before config loads
+  launcher.innerHTML = ICONS.message;
   document.body.appendChild(launcher);
 
   // Hover animations
@@ -113,14 +149,19 @@
     .then(function (res) { return res.json(); })
     .then(function (config) {
       if (config && !config.error) {
+        // Apply container background to iframe
         if (config.container_background) {
           iframe.style.background = config.container_background;
         }
+        // Apply launcher color from bubble_color or primary_color
         var finalLauncherColor = config.bubble_color || config.primary_color || '#6366f1';
         launcher.style.background = finalLauncherColor;
         launcher.style.boxShadow = '0 10px 25px ' + finalLauncherColor + '66';
         launcher.setAttribute('data-normal-shadow', '0 10px 25px ' + finalLauncherColor + '66');
         launcher.setAttribute('data-hover-shadow', '0 15px 35px ' + finalLauncherColor + '99');
+        // Apply dynamic launcher icon
+        var iconStyle = config.launcher_icon || config.icon_style || config.launcher_style || 'message';
+        setLauncherIcon(iconStyle, config.logo_url || config.avatar_url || null);
       }
     })
     .catch(function (err) {
