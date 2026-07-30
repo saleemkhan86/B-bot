@@ -9,39 +9,15 @@ const GROQ_API_URL = 'https://api.groq.com/openai/v1/chat/completions';
 const DEFAULT_GROQ_MODEL = 'llama-3.3-70b-versatile';
 
 // ── CORS ──────────────────────────────────────────────────────
-function getChatCorsHeaders(request: Request) {
-  const origin = request.headers.get('origin');
-  const allowedOrigins = [
-    'https://estateflow11.netlify.app',
-    'http://localhost:5173',
-    'http://localhost:3000',
-    'http://127.0.0.1:5173',
-    'http://127.0.0.1:3000',
-    'null'
-  ];
+// Wildcard CORS so widget.js can be embedded on any external domain.
+const corsHeaders = {
+  'Access-Control-Allow-Origin': '*',
+  'Access-Control-Allow-Methods': 'GET, POST, PATCH, OPTIONS',
+  'Access-Control-Allow-Headers': 'Content-Type, Authorization',
+};
 
-  let allowedOrigin = 'https://estateflow11.netlify.app'; // fallback
-  if (origin) {
-    const isAllowed = allowedOrigins.includes(origin) ||
-      origin.startsWith('http://localhost:') ||
-      origin.startsWith('http://127.0.0.1:');
-    if (isAllowed) {
-      allowedOrigin = origin;
-    }
-  }
-
-  return {
-    'Access-Control-Allow-Origin': allowedOrigin,
-    'Access-Control-Allow-Methods': 'POST, GET, OPTIONS',
-    'Access-Control-Allow-Headers': 'Content-Type, Authorization',
-    'Access-Control-Allow-Credentials': 'true',
-    'Access-Control-Max-Age': '86400',
-    'Vary': 'Origin',
-  };
-}
-
-export async function OPTIONS(request: NextRequest) {
-  return new NextResponse(null, { status: 204, headers: getChatCorsHeaders(request) });
+export async function OPTIONS() {
+  return new Response(null, { status: 200, headers: corsHeaders });
 }
 
 // ============================================================
@@ -182,7 +158,6 @@ async function fetchBotContext(supabase: any, botId: string, queryText: string):
 
 export async function POST(request: NextRequest) {
   cleanupRateLimits();
-  const corsHeaders = getChatCorsHeaders(request);
 
   try {
     let body: unknown;
@@ -460,5 +435,5 @@ export async function POST(request: NextRequest) {
 }
 
 export async function GET(request: NextRequest) {
-  return NextResponse.json({ status: 'OK', message: 'API is online' }, { headers: getChatCorsHeaders(request) });
+  return NextResponse.json({ status: 'OK', message: 'API is online' }, { headers: corsHeaders });
 }

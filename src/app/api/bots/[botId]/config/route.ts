@@ -7,6 +7,16 @@ interface RouteParams {
   params: Promise<{ botId: string }>;
 }
 
+const corsHeaders = {
+  'Access-Control-Allow-Origin': '*',
+  'Access-Control-Allow-Methods': 'GET, POST, PATCH, OPTIONS',
+  'Access-Control-Allow-Headers': 'Content-Type, Authorization',
+};
+
+export async function OPTIONS() {
+  return new Response(null, { status: 200, headers: corsHeaders });
+}
+
 export async function GET(req: NextRequest, { params }: RouteParams) {
   try {
     const { botId } = await params;
@@ -28,15 +38,15 @@ export async function GET(req: NextRequest, { params }: RouteParams) {
         logo_url: null,
         launcher_style: 'chat-bubble',
         remove_branding: false,
-      });
+      }, { headers: corsHeaders });
     }
 
     return NextResponse.json({
       ...bot,
       bot_name: bot.name
-    });
+    }, { headers: corsHeaders });
   } catch (err: unknown) {
     const msg = err instanceof Error ? err.message : 'Error';
-    return NextResponse.json({ error: msg }, { status: 500 });
+    return NextResponse.json({ error: msg }, { status: 500, headers: corsHeaders });
   }
 }
