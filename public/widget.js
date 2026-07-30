@@ -93,12 +93,39 @@
   // Hover animations
   launcher.addEventListener('mouseenter', function () {
     launcher.style.transform = 'scale(1.05)';
-    launcher.style.boxShadow = '0 15px 35px rgba(99,102,241,0.6)';
+    if (launcher.getAttribute('data-hover-shadow')) {
+      launcher.style.boxShadow = launcher.getAttribute('data-hover-shadow');
+    } else {
+      launcher.style.boxShadow = '0 15px 35px rgba(99,102,241,0.6)';
+    }
   });
   launcher.addEventListener('mouseleave', function () {
     launcher.style.transform = 'scale(1)';
-    launcher.style.boxShadow = '0 10px 25px rgba(99,102,241,0.4)';
+    if (launcher.getAttribute('data-normal-shadow')) {
+      launcher.style.boxShadow = launcher.getAttribute('data-normal-shadow');
+    } else {
+      launcher.style.boxShadow = '0 10px 25px rgba(99,102,241,0.4)';
+    }
   });
+
+  // ── Fetch configuration dynamically bypassing browser cache ────────────────
+  fetch(backendOrigin + '/api/bots/' + encodeURIComponent(botId) + '/config?t=' + Date.now())
+    .then(function (res) { return res.json(); })
+    .then(function (config) {
+      if (config && !config.error) {
+        if (config.container_background) {
+          iframe.style.background = config.container_background;
+        }
+        var finalLauncherColor = config.bubble_color || config.primary_color || '#6366f1';
+        launcher.style.background = finalLauncherColor;
+        launcher.style.boxShadow = '0 10px 25px ' + finalLauncherColor + '66';
+        launcher.setAttribute('data-normal-shadow', '0 10px 25px ' + finalLauncherColor + '66');
+        launcher.setAttribute('data-hover-shadow', '0 15px 35px ' + finalLauncherColor + '99');
+      }
+    })
+    .catch(function (err) {
+      console.warn('B.bot Loader: Failed to fetch bot design config:', err);
+    });
 
   // ── 3. Toggle Logic ───────────────────────────────────────────────────────
   launcher.addEventListener('click', function () {
@@ -110,7 +137,7 @@
     }
   });
 
-  // ── 4. Listen for close messages from the iframe ──────────────────────────
+  // ── 4. Listen for close and log messages from the iframe ──────────────────
   window.addEventListener('message', function (event) {
     // Accept messages from our backend origin or null (sandboxed iframe)
     if (event.origin !== backendOrigin && event.origin !== 'null') return;
@@ -123,6 +150,23 @@
         iframe.style.display = 'block';
         launcher.style.display = 'none';
       }
+    }
+
+    if (event.data && event.data.type === 'bbot-message') {
+      var logPayload = {
+        botId: event.data.botId || botId,
+        sessionId: event.data.sessionId || 'widget_visitor_session',
+        sender: event.data.sender,
+        message: event.data.message
+      };
+
+      fetch(backendOrigin + '/api/chat', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(logPayload)
+      }).catch(function (err) {
+        console.error('B.bot Loader: Failed to log message via API:', err);
+      });
     }
   });
 

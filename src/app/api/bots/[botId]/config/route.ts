@@ -21,6 +21,7 @@ export async function GET(req: NextRequest, { params }: RouteParams) {
     if (error || !bot) {
       return NextResponse.json({
         name: 'B.bot Assistant',
+        bot_name: 'B.bot Assistant',
         primary_color: '#6366f1',
         bubble_color: '#f3f4f6',
         container_background: '#ffffff',
@@ -30,7 +31,10 @@ export async function GET(req: NextRequest, { params }: RouteParams) {
       });
     }
 
-    return NextResponse.json(bot);
+    return NextResponse.json({
+      ...bot,
+      bot_name: bot.name
+    });
   } catch (err: unknown) {
     const msg = err instanceof Error ? err.message : 'Error';
     return NextResponse.json({ error: msg }, { status: 500 });

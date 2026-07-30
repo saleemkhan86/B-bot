@@ -18,6 +18,17 @@ export async function GET(req: NextRequest, { params }: RouteParams) {
       return NextResponse.json({ error: 'Unauthorized' }, { status: 401 });
     }
 
+    // Verify bot ownership
+    const { data: bot, error: botErr } = await supabase
+      .from('bots')
+      .select('id')
+      .eq('id', botId)
+      .single();
+
+    if (botErr || !bot) {
+      return NextResponse.json({ error: 'Unauthorized or Bot not found' }, { status: 403 });
+    }
+
     // 1. Total sessions count
     const { count: totalConversations, error: convErr } = await supabaseAdmin
       .from('chat_sessions')

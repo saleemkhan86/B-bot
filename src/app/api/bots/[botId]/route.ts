@@ -1,5 +1,6 @@
 import { NextRequest, NextResponse } from 'next/server';
 import { createClient } from '@/utils/supabase/server';
+import { supabaseAdmin } from '@/utils/supabase/admin';
 
 export const dynamic = 'force-dynamic';
 
@@ -49,37 +50,33 @@ export async function PATCH(req: NextRequest, { params }: RouteParams) {
 
     const body = await req.json();
     
-    // Whitelist allowed updates
+    // Map body attributes including system_prompt/instructions aliases
+    const name = body.name;
+    const system_prompt = body.system_prompt !== undefined ? body.system_prompt : body.instructions;
+    const fallback_response = body.fallback_response;
+    const temperature = body.temperature !== undefined ? parseFloat(body.temperature) : undefined;
+    const confidence_threshold = body.confidence_threshold !== undefined ? parseFloat(body.confidence_threshold) : undefined;
+    const primary_color = body.primary_color;
+    const bubble_color = body.bubble_color;
+    const container_background = body.container_background || body.container_color || body.bg_color;
+    const logo_url = body.logo_url;
+    const launcher_style = body.launcher_style;
+    const remove_branding = body.remove_branding !== undefined ? Boolean(body.remove_branding) : undefined;
+
     const updates: Record<string, unknown> = {};
-    const allowedFields = [
-      'name',
-      'system_prompt',
-      'ai_model',
-      'temperature',
-      'confidence_threshold',
-      'fallback_response',
-      'primary_color',
-      'bubble_color',
-      'container_background',
-      'logo_url',
-      'launcher_style',
-      'remove_branding'
-    ];
+    if (name !== undefined) updates.name = name;
+    if (system_prompt !== undefined) updates.system_prompt = system_prompt;
+    if (fallback_response !== undefined) updates.fallback_response = fallback_response;
+    if (temperature !== undefined) updates.temperature = temperature;
+    if (confidence_threshold !== undefined) updates.confidence_threshold = confidence_threshold;
+    if (primary_color !== undefined) updates.primary_color = primary_color;
+    if (bubble_color !== undefined) updates.bubble_color = bubble_color;
+    if (container_background !== undefined) updates.container_background = container_background;
+    if (logo_url !== undefined) updates.logo_url = logo_url;
+    if (launcher_style !== undefined) updates.launcher_style = launcher_style;
+    if (remove_branding !== undefined) updates.remove_branding = remove_branding;
 
-    if (body.container_color !== undefined && body.container_background === undefined) {
-      body.container_background = body.container_color;
-    }
-    if (body.bg_color !== undefined && body.container_background === undefined) {
-      body.container_background = body.bg_color;
-    }
-
-    for (const key of allowedFields) {
-      if (body[key] !== undefined) {
-        updates[key] = body[key];
-      }
-    }
-
-    const { data: updatedBot, error } = await supabase
+    const { data: updatedBot, error } = await supabaseAdmin
       .from('bots')
       .update(updates)
       .eq('id', botId)

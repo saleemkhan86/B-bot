@@ -1,5 +1,6 @@
 import { NextRequest, NextResponse } from 'next/server';
 import { createClient } from '@/utils/supabase/server';
+import { supabaseAdmin } from '@/utils/supabase/admin';
 
 export const dynamic = 'force-dynamic';
 
@@ -17,8 +18,19 @@ export async function GET(req: NextRequest, { params }: RouteParams) {
       return NextResponse.json({ error: 'Unauthorized' }, { status: 401 });
     }
 
-    // Fetch all sessions for this bot, prioritizing sessions requiring human assistance (priority=true)
-    const { data: sessions, error: sessErr } = await supabase
+    // Verify bot ownership using RLS-enforced client
+    const { data: bot, error: botErr } = await supabase
+      .from('bots')
+      .select('id')
+      .eq('id', botId)
+      .single();
+
+    if (botErr || !bot) {
+      return NextResponse.json({ error: 'Unauthorized or Bot not found' }, { status: 403 });
+    }
+
+    // Fetch all sessions for this bot using supabaseAdmin to guarantee non-zero metrics
+    const { data: sessions, error: sessErr } = await supabaseAdmin
       .from('chat_sessions')
       .select('*')
       .eq('bot_id', botId)
@@ -33,9 +45,9 @@ export async function GET(req: NextRequest, { params }: RouteParams) {
       return NextResponse.json({ sessions: [] });
     }
 
-    // Fetch messages for all these sessions
+    // Fetch messages for all these sessions using supabaseAdmin
     const sessionIds = sessions.map((s) => s.id);
-    const { data: messages, error: msgErr } = await supabase
+    const { data: messages, error: msgErr } = await supabaseAdmin
       .from('chat_messages')
       .select('*')
       .in('session_id', sessionIds)

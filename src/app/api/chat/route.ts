@@ -195,13 +195,60 @@ export async function POST(request: NextRequest) {
       );
     }
 
-    const { bot_id, session_id, message_text } = (body as { bot_id?: string; session_id?: string; message_text?: string }) || {};
+    const bodyObj = body as any;
+    const bot_id = bodyObj.botId || bodyObj.bot_id;
+    const session_id = bodyObj.sessionId || bodyObj.session_id;
+    const message_text = bodyObj.message || bodyObj.message_text;
+    const sender = bodyObj.sender; // 'user' or 'bot'
 
     if (!bot_id || !session_id || !message_text) {
       return NextResponse.json(
-        { error: 'Missing required fields: bot_id, session_id, message_text' },
+        { error: 'Missing required fields: botId/bot_id, sessionId/session_id, message/message_text' },
         { status: 400, headers: corsHeaders }
       );
+    }
+
+    // ── Single Supabase client for the entire request ─────────
+    const supabase = await createClient();
+
+    // ── Log-only Flow (Direct message logging from widgets/external) ─────────
+    if (sender && (sender === 'user' || sender === 'bot')) {
+      try {
+        const { error: sessionUpsertError } = await supabase
+          .from('chat_sessions')
+          .upsert(
+            {
+              id: session_id,
+              bot_id: bot_id,
+              visitor_identifier: 'widget_visitor',
+              last_message_at: new Date().toISOString()
+            },
+            { onConflict: 'id' }
+          );
+
+        if (sessionUpsertError) {
+          console.error('Chat API (log-only): Session upsert error:', sessionUpsertError);
+        }
+
+        const { error: insertError } = await supabase
+          .from('chat_messages')
+          .insert({
+            sender: sender,
+            message_text: message_text,
+            session_id: session_id,
+            bot_id: bot_id,
+          });
+
+        if (insertError) {
+          console.error('Chat API (log-only): Message insert error:', insertError);
+          return NextResponse.json({ error: insertError.message }, { status: 500, headers: corsHeaders });
+        }
+
+        return NextResponse.json({ success: true }, { headers: corsHeaders });
+      } catch (err: any) {
+        console.error('Chat API (log-only): Exception:', err);
+        return NextResponse.json({ error: err.message || err }, { status: 500, headers: corsHeaders });
+      }
     }
 
     // ── Rate limit check ──────────────────────────────────────
@@ -220,9 +267,6 @@ export async function POST(request: NextRequest) {
         { status: 499, headers: corsHeaders }
       );
     }
-
-    // ── Single Supabase client for the entire request ─────────
-    const supabase = await createClient();
 
     // ── STEP 1: Get bot data (from cache or DB) ───────────────
     let botData = getCachedBot(bot_id);
@@ -394,51 +438,6 @@ export async function POST(request: NextRequest) {
         botResponseText = customFallback;
       }
     }
-
-    // ── STEP 3: Log to DB (fire-and-forget, non-blocking) ────
-    (async () => {
-      try {
-        // Ensure the session exists
-        const { error: sessionUpsertError } = await supabase
-          .from('chat_sessions')
-          .upsert(
-            {
-              id: session_id,
-              bot_id: bot_id,
-              visitor_identifier: 'widget_visitor',
-            },
-            { onConflict: 'id' }
-          );
-
-        if (sessionUpsertError) {
-          console.error('Chat API: Session upsert error:', sessionUpsertError);
-        }
-
-        // Insert both messages in a single batch insert
-        const { error: insertError } = await supabase
-          .from('chat_messages')
-          .insert([
-            {
-              sender: 'user',
-              message_text: message_text,
-              session_id: session_id,
-              bot_id: bot_id,
-            },
-            {
-              sender: 'bot',
-              message_text: botResponseText,
-              session_id: session_id,
-              bot_id: bot_id,
-            },
-          ]);
-
-        if (insertError) {
-          console.error('Chat API: Message insert error:', insertError);
-        }
-      } catch (err) {
-        console.error('Chat API: Background DB logging failed:', err);
-      }
-    })();
 
     return NextResponse.json({ response: botResponseText }, { headers: corsHeaders });
   } catch (err: unknown) {
