@@ -143,37 +143,9 @@ export default function EmbedPageClient({ botId }: { botId: string }) {
     }
   }, [isOpen]);
 
-  const notifyParentMessage = useCallback((sender: 'user' | 'bot', messageText: string) => {
-    if (typeof window !== 'undefined') {
-      try {
-        if (window.parent && window.parent !== window) {
-          window.parent.postMessage({
-            type: 'bbot-message',
-            botId: activeBotId,
-            sessionId: sessionId,
-            sender: sender,
-            message: messageText
-          }, '*');
-        } else {
-          // Direct embed view fallback
-          fetch('/api/chat', {
-            method: 'POST',
-            headers: { 'Content-Type': 'application/json' },
-            body: JSON.stringify({
-              botId: activeBotId,
-              sessionId: sessionId,
-              sender: sender,
-              message: messageText
-            })
-          }).catch(err => console.warn('Failed direct message log:', err));
-        }
-      } catch (e) {
-        console.warn('postMessage failed:', e);
-      }
-    }
-  }, [activeBotId, sessionId]);
-
-  // ── Send message ─────────────────────────────────────────────────────────
+  // ── Send message ───────────────────────────────────────────
+  // All persistence (session upsert + user msg + bot reply) happens server-side
+  // in a single /api/chat transaction. No postMessage relay needed.
   const sendMessage = useCallback(async () => {
     const text = inputText.trim();
     if (!text || isSending) return;
@@ -196,7 +168,6 @@ export default function EmbedPageClient({ botId }: { botId: string }) {
 
     setIsSending(true);
     setMessages((prev) => [...prev, { id: generateId(), sender: 'user', text }]);
-    notifyParentMessage('user', text);
     setInputText('');
     setIsTyping(true);
 
@@ -204,7 +175,8 @@ export default function EmbedPageClient({ botId }: { botId: string }) {
       const response = await fetch('/api/chat', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ bot_id: activeBotId, session_id: sessionId, message_text: text }),
+        // Single payload — server handles session upsert + message logging + AI + reply logging
+        body: JSON.stringify({ botId: activeBotId, sessionId: sessionId, message: text }),
         signal: controller.signal,
       });
 
@@ -215,21 +187,18 @@ export default function EmbedPageClient({ botId }: { botId: string }) {
         const botText =
           data.response || data.message || data.text || "I didn't receive a valid response from the server.";
         setMessages((prev) => [...prev, { id: generateId(), sender: 'bot', text: botText }]);
-        notifyParentMessage('bot', botText);
       } else if (response.status === 429) {
         const rateLimitMsg = 'Please slow down — wait a moment before sending another message.';
         setMessages((prev) => [
           ...prev,
           { id: generateId(), sender: 'bot', text: rateLimitMsg },
         ]);
-        notifyParentMessage('bot', rateLimitMsg);
       } else {
         const errorMsg = 'Sorry, there was an error processing your request.';
         setMessages((prev) => [
           ...prev,
           { id: generateId(), sender: 'bot', text: errorMsg },
         ]);
-        notifyParentMessage('bot', errorMsg);
       }
     } catch (err: unknown) {
       if (err instanceof Error && err.name === 'AbortError') {
@@ -242,12 +211,11 @@ export default function EmbedPageClient({ botId }: { botId: string }) {
         ...prev,
         { id: generateId(), sender: 'bot', text: networkErrorMsg },
       ]);
-      notifyParentMessage('bot', networkErrorMsg);
     } finally {
       abortControllerRef.current = null;
       setIsSending(false);
     }
-  }, [inputText, isSending, activeBotId, sessionId, notifyParentMessage]);
+  }, [inputText, isSending, activeBotId, sessionId]);
 
   const handleKeyPress = (e: React.KeyboardEvent<HTMLInputElement>) => {
     if (e.key === 'Enter') sendMessage();

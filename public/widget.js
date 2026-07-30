@@ -178,7 +178,9 @@
     }
   });
 
-  // ── 4. Listen for close and log messages from the iframe ──────────────────
+  // ── 4. Listen for toggle events from the iframe ───────────────────────────
+  // Note: chat logging is now handled server-side in /api/chat (single-transaction).
+  // No bbot-message relay needed here.
   window.addEventListener('message', function (event) {
     // Accept messages from our backend origin or null (sandboxed iframe)
     if (event.origin !== backendOrigin && event.origin !== 'null') return;
@@ -191,23 +193,6 @@
         iframe.style.display = 'block';
         launcher.style.display = 'none';
       }
-    }
-
-    if (event.data && event.data.type === 'bbot-message') {
-      var logPayload = {
-        botId: event.data.botId || botId,
-        sessionId: event.data.sessionId || 'widget_visitor_session',
-        sender: event.data.sender,
-        message: event.data.message
-      };
-
-      fetch(backendOrigin + '/api/chat', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify(logPayload)
-      }).catch(function (err) {
-        console.error('B.bot Loader: Failed to log message via API:', err);
-      });
     }
   });
 

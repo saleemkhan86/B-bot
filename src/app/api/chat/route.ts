@@ -172,66 +172,20 @@ export async function POST(request: NextRequest) {
     }
 
     const bodyObj = body as any;
-    const bot_id = bodyObj.botId || bodyObj.bot_id;
+
+    // Accept both naming conventions (camelCase from embed, snake_case from legacy callers)
+    const bot_id     = bodyObj.botId     || bodyObj.bot_id;
     const session_id = bodyObj.sessionId || bodyObj.session_id;
     const message_text = bodyObj.message || bodyObj.message_text;
-    const sender = bodyObj.sender; // 'user' or 'bot'
 
     if (!bot_id || !session_id || !message_text) {
       return NextResponse.json(
-        { error: 'Missing required fields: botId/bot_id, sessionId/session_id, message/message_text' },
+        { error: 'Missing required fields: botId, sessionId, message' },
         { status: 400, headers: corsHeaders }
       );
     }
 
-    // ── Single Supabase client for the entire request ─────────
-    const supabase = await createClient();
-
-    // ── Log-only Flow (Direct message logging from widgets/external) ─────────
-    // Uses supabaseAdmin to bypass RLS — widget requests have no user auth context.
-    if (sender && (sender === 'user' || sender === 'bot')) {
-      try {
-        const now = new Date().toISOString();
-
-        const { error: sessionUpsertError } = await supabaseAdmin
-          .from('chat_sessions')
-          .upsert(
-            {
-              id: session_id,
-              bot_id: bot_id,
-              visitor_identifier: 'widget_visitor',
-              last_message_at: now,
-            },
-            { onConflict: 'id' }
-          );
-
-        if (sessionUpsertError) {
-          console.error('Chat API (log-only): Session upsert error:', sessionUpsertError.message);
-        }
-
-        const { error: insertError } = await supabaseAdmin
-          .from('chat_messages')
-          .insert({
-            session_id: session_id,
-            bot_id: bot_id,
-            sender: sender,
-            message_text: message_text,
-            created_at: now,
-          });
-
-        if (insertError) {
-          console.error('Chat API (log-only): Message insert error:', insertError.message);
-          return NextResponse.json({ error: insertError.message }, { status: 500, headers: corsHeaders });
-        }
-
-        return NextResponse.json({ success: true }, { headers: corsHeaders });
-      } catch (err: any) {
-        console.error('Chat API (log-only): Exception:', err);
-        return NextResponse.json({ error: err.message || String(err) }, { status: 500, headers: corsHeaders });
-      }
-    }
-
-    // ── Rate limit check ──────────────────────────────────────
+    // ── Rate limit check ──────────────────────────────────────────────────────
     if (isRateLimited(session_id)) {
       return NextResponse.json(
         { error: 'Too many requests. Please wait a moment before sending another message.' },
@@ -239,93 +193,110 @@ export async function POST(request: NextRequest) {
       );
     }
 
-    // ── Client disconnect early-exit ──────────────────────────
+    // ── Client disconnect early-exit ──────────────────────────────────────────
     if (request.signal.aborted) {
-      console.log('Chat API: Client disconnected before processing. Skipping.');
-      return NextResponse.json(
-        { error: 'Request aborted by client' },
-        { status: 499, headers: corsHeaders }
-      );
+      return NextResponse.json({ error: 'Request aborted by client' }, { status: 499, headers: corsHeaders });
     }
 
-    // ── STEP 1: Get bot data (from cache or DB) ───────────────
+    const now = new Date().toISOString();
+
+    // ── STEP 1: Upsert chat session (supabaseAdmin bypasses RLS for widget traffic) ──
+    const { error: sessionErr } = await supabaseAdmin
+      .from('chat_sessions')
+      .upsert(
+        {
+          id:                   session_id,
+          bot_id:               bot_id,
+          visitor_identifier:   'widget_visitor',
+          last_message_at:      now,
+        },
+        { onConflict: 'id' }
+      );
+
+    if (sessionErr) {
+      console.error('Chat API: Session upsert error:', sessionErr.message);
+    }
+
+    // ── STEP 2: Persist user message ─────────────────────────────────────────
+    const { error: userMsgErr } = await supabaseAdmin
+      .from('chat_messages')
+      .insert({
+        session_id:   session_id,
+        bot_id:       bot_id,
+        sender:       'user',
+        message_text: message_text,
+        created_at:   now,
+      });
+
+    if (userMsgErr) {
+      console.error('Chat API: User message insert error:', userMsgErr.message);
+    }
+
+    // ── STEP 3: Load bot data (cached or DB via admin client) ─────────────────
     let botData = getCachedBot(bot_id);
 
     if (!botData) {
       try {
-        const res = await supabase
+        const { data, error: botErr } = await supabaseAdmin
           .from('bots')
           .select('*')
           .eq('id', bot_id)
           .maybeSingle();
 
-        if (res.error) {
-          console.error('Chat API: Error fetching bot from Supabase:', res.error);
-          return NextResponse.json(
-            { error: 'Failed to retrieve bot context.' },
-            { status: 500, headers: corsHeaders }
-          );
+        if (botErr) {
+          console.error('Chat API: Bot fetch error:', botErr.message);
+          return NextResponse.json({ error: 'Failed to retrieve bot context.' }, { status: 500, headers: corsHeaders });
         }
 
-        botData = res.data;
-        if (botData) {
-          setCachedBot(bot_id, botData);
-        }
+        botData = data;
+        if (botData) setCachedBot(bot_id, botData);
       } catch (dbErr) {
         console.error('Chat API: Supabase connection failed:', dbErr);
-        return NextResponse.json(
-          { error: 'Database connection failed' },
-          { status: 500, headers: corsHeaders }
-        );
+        return NextResponse.json({ error: 'Database connection failed' }, { status: 500, headers: corsHeaders });
       }
     }
 
-    // ── Human Handoff Intent Detection ─────────────────────────────────
+    // ── STEP 4: Human handoff intent detection ────────────────────────────────
     const handoffTriggers = [
-      'connect me to a human',
-      'talk to agent',
-      'talk to a human',
-      'speak with human',
-      'speak to agent',
-      'connect to agent',
-      'human support',
-      'representative',
-      'real person',
-      'speak to a person'
+      'connect me to a human', 'talk to agent', 'talk to a human',
+      'speak with human', 'speak to agent', 'connect to agent',
+      'human support', 'representative', 'real person', 'speak to a person',
     ];
 
     const lowerMessage = message_text.trim().toLowerCase();
-    const isHandoffRequested = handoffTriggers.some((trigger) => lowerMessage.includes(trigger));
+    const isHandoffRequested = handoffTriggers.some((t) => lowerMessage.includes(t));
 
-    // Extract email if message contains an email address (for handoff follow-up)
     const emailMatch = message_text.match(/[a-zA-Z0-9._%+-]+@[a-zA-Z0-9.-]+\.[a-zA-Z]{2,}/);
     const capturedEmail = emailMatch ? emailMatch[0] : null;
 
     let botResponseText = '';
 
     if (isHandoffRequested) {
-      botResponseText = "I understand! I've notified our support team. Please drop your email address below, along with any specific details about your request. Our team will review our chat history and get back to you directly as soon as possible!";
-      
-      // Asynchronously tag session in Supabase as priority: true & status: 'needs_human'
-      (async () => {
-        try {
-          await supabase
-            .from('chat_sessions')
-            .upsert({
-              id: session_id,
-              bot_id: bot_id,
-              visitor_identifier: 'widget_visitor',
-              status: 'needs_human',
-              priority: true,
-              ...(capturedEmail ? { user_email: capturedEmail } : {}),
-              last_message_at: new Date().toISOString()
-            }, { onConflict: 'id' });
-        } catch (err) {
-          console.error('Failed to set priority handoff on session:', err);
-        }
-      })();
+      botResponseText =
+        "I understand! I've notified our support team. Please drop your email address below, along with any specific details about your request. Our team will review our chat history and get back to you directly as soon as possible!";
+
+      // Tag session as needing human (fire-and-forget)
+      supabaseAdmin
+        .from('chat_sessions')
+        .upsert(
+          {
+            id:                 session_id,
+            bot_id:             bot_id,
+            visitor_identifier: 'widget_visitor',
+            status:             'needs_human',
+            priority:           true,
+            last_message_at:    now,
+            ...(capturedEmail ? { user_email: capturedEmail } : {}),
+          },
+          { onConflict: 'id' }
+        )
+        .then(({ error }) => {
+          if (error) console.error('Chat API: Handoff session update error:', error.message);
+        });
     } else {
-      // ── Build system instructions with strict bot_id multi-tenant context ────────
+      // ── STEP 5: Build system prompt with RAG context ───────────────────────
+      // Use regular supabase client for RAG (vector search needs user-scoped client or admin)
+      const supabase = await createClient();
       const retrievedRagContext = await fetchBotContext(supabase, bot_id, message_text);
 
       const hasValidWebsiteData =
@@ -335,17 +306,21 @@ export async function POST(request: NextRequest) {
           : Object.keys(botData.website_data).length > 0);
 
       const directWebsiteContext = hasValidWebsiteData
-        ? typeof botData?.website_data === 'string' ? botData.website_data : JSON.stringify(botData?.website_data)
+        ? typeof botData?.website_data === 'string'
+          ? botData.website_data
+          : JSON.stringify(botData?.website_data)
         : '';
 
-      const combinedContext = [retrievedRagContext, directWebsiteContext].filter(Boolean).join('\n\n') || 'No additional website context available.';
+      const combinedContext =
+        [retrievedRagContext, directWebsiteContext].filter(Boolean).join('\n\n') ||
+        'No additional website context available.';
 
       const systemPrompt = `${botData?.system_prompt || 'You are a helpful customer support assistant.'}\nContext from company knowledge base:\n${combinedContext}`;
 
-      // ── STEP 2: Call Groq API ─────────────────────────────────
-      const activeApiKey = botData?.groq_api_key || process.env.GROQ_API_KEY;
-      const activeModel = botData?.model_name || DEFAULT_GROQ_MODEL;
-      const activeTemp = typeof (botData as any)?.temperature === 'number' ? (botData as any).temperature : 0.7;
+      // ── STEP 6: Call Groq AI ──────────────────────────────────────────────
+      const activeApiKey  = botData?.groq_api_key || process.env.GROQ_API_KEY;
+      const activeModel   = botData?.model_name   || DEFAULT_GROQ_MODEL;
+      const activeTemp    = typeof (botData as any)?.temperature === 'number' ? (botData as any).temperature : 0.7;
       const customFallback = (botData as any)?.fallback_response || "I'm sorry, I don't have that information.";
 
       if (!activeApiKey || activeApiKey.trim() === '') {
@@ -358,78 +333,77 @@ export async function POST(request: NextRequest) {
 
       try {
         if (request.signal.aborted) {
-          console.log('Chat API: Client disconnected before Groq call. Skipping.');
-          return NextResponse.json(
-            { error: 'Request aborted by client' },
-            { status: 499, headers: corsHeaders }
-          );
+          return NextResponse.json({ error: 'Request aborted by client' }, { status: 499, headers: corsHeaders });
         }
 
-        const aiPromise = fetch(GROQ_API_URL, {
+        const groqResponse = await fetch(GROQ_API_URL, {
           method: 'POST',
           headers: {
             'Content-Type': 'application/json',
             'Authorization': `Bearer ${activeApiKey}`,
           },
           body: JSON.stringify({
-            model: activeModel,
+            model:                activeModel,
             messages: [
               { role: 'system', content: systemPrompt },
-              { role: 'user', content: message_text },
+              { role: 'user',   content: message_text },
             ],
-            temperature: activeTemp,
+            temperature:          activeTemp,
             max_completion_tokens: 1024,
-            top_p: 1,
-            stream: false,
+            top_p:                1,
+            stream:               false,
           }),
           signal: request.signal,
         });
 
-        const groqResponse = await aiPromise;
-
         if (!groqResponse.ok) {
           const errBody = await groqResponse.text();
           console.error(`Chat API: Groq returned ${groqResponse.status}:`, errBody);
-
-          if (groqResponse.status === 429) {
-            return NextResponse.json(
-              { error: 'AI rate limit reached. Please wait a moment.' },
-              { status: 429, headers: corsHeaders }
-            );
-          }
-
-          botResponseText = customFallback;
+          botResponseText = groqResponse.status === 429
+            ? 'AI rate limit reached. Please wait a moment.'
+            : customFallback;
         } else {
           const groqData = await groqResponse.json();
-          botResponseText =
-            groqData.choices?.[0]?.message?.content ||
-            customFallback;
+          botResponseText = groqData.choices?.[0]?.message?.content || customFallback;
         }
       } catch (aiErr: unknown) {
-        const errName = aiErr instanceof Error ? aiErr.name : '';
-        if (errName === 'AbortError' || request.signal.aborted) {
-          console.log('Chat API: Client disconnected during Groq call. Aborting gracefully.');
-          return NextResponse.json(
-            { error: 'Request aborted by client' },
-            { status: 499, headers: corsHeaders }
-          );
+        const isAbortErr = aiErr instanceof Error && aiErr.name === 'AbortError';
+        if (isAbortErr || request.signal.aborted) {
+          return NextResponse.json({ error: 'Request aborted by client' }, { status: 499, headers: corsHeaders });
         }
         console.error('Chat API: Groq API call failed:', aiErr);
         botResponseText = customFallback;
       }
     }
 
+    // ── STEP 7: Persist bot reply ─────────────────────────────────────────────
+    const { error: botMsgErr } = await supabaseAdmin
+      .from('chat_messages')
+      .insert({
+        session_id:   session_id,
+        bot_id:       bot_id,
+        sender:       'bot',
+        message_text: botResponseText,
+        created_at:   new Date().toISOString(),
+      });
+
+    if (botMsgErr) {
+      console.error('Chat API: Bot message insert error:', botMsgErr.message);
+    }
+
     return NextResponse.json({ response: botResponseText }, { headers: corsHeaders });
+
   } catch (err: unknown) {
-    // Client disconnected (ECONNRESET) — log cleanly, don't treat as a crash
     const isAbort =
       (err instanceof Error && err.name === 'AbortError') ||
       (typeof err === 'object' && err !== null && 'code' in err && (err as { code: string }).code === 'ECONNRESET') ||
       request.signal.aborted;
+
     if (isAbort) {
       console.log('Chat API: Client connection reset/aborted. No action needed.');
       return NextResponse.json({ error: 'Connection reset' }, { status: 499, headers: corsHeaders });
     }
+
     console.error('Chat API: Critical error:', err);
     const message = err instanceof Error ? err.message : 'Unknown error';
     return NextResponse.json(
@@ -439,6 +413,7 @@ export async function POST(request: NextRequest) {
   }
 }
 
-export async function GET(request: NextRequest) {
-  return NextResponse.json({ status: 'OK', message: 'API is online' }, { headers: corsHeaders });
+export async function GET() {
+  return NextResponse.json({ status: 'OK', message: 'Chat API is online' }, { headers: corsHeaders });
 }
+
