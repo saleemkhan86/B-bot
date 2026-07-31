@@ -1,6 +1,6 @@
 import { NextResponse, NextRequest } from 'next/server';
+import { createClient as createSupabaseClient } from '@supabase/supabase-js';
 import { createClient } from '@/utils/supabase/server';
-import { supabaseAdmin } from '@/utils/supabase/admin';
 
 export const dynamic = 'force-dynamic';
 
@@ -19,6 +19,37 @@ const corsHeaders = {
 
 export async function OPTIONS() {
   return new Response(null, { status: 200, headers: corsHeaders });
+}
+
+/**
+ * Creates a fresh Supabase admin client per-request.
+ * Using a per-request instance (instead of a module-level singleton)
+ * guarantees the service-role key is read from process.env at call time,
+ * which avoids stale-env bugs in long-running serverless containers.
+ */
+function makeAdminClient() {
+  const url = process.env.NEXT_PUBLIC_SUPABASE_URL;
+  const key = process.env.SUPABASE_SERVICE_ROLE_KEY;
+
+  if (!url || !key) {
+    throw new Error(
+      '[Chat API] NEXT_PUBLIC_SUPABASE_URL or SUPABASE_SERVICE_ROLE_KEY is not set in .env.local'
+    );
+  }
+  if (!key.startsWith('eyJ')) {
+    throw new Error(
+      '[Chat API] SUPABASE_SERVICE_ROLE_KEY does not look like a JWT. ' +
+      'Go to Supabase → Project Settings → API → service_role (secret) and copy the eyJ... value.'
+    );
+  }
+
+  return createSupabaseClient(url, key, {
+    auth: {
+      persistSession:    false,
+      autoRefreshToken:  false,
+      detectSessionInUrl: false,
+    },
+  });
 }
 
 // ============================================================
@@ -161,97 +192,183 @@ export async function POST(request: NextRequest) {
   cleanupRateLimits();
 
   try {
-    let body: unknown;
+    // ── Parse body ─────────────────────────────────────────────────
+    let rawBody: string | null = null;
+    let bodyObj: Record<string, any> = {};
     try {
-      body = await request.json();
+      rawBody = await request.text();
+      bodyObj = rawBody ? JSON.parse(rawBody) : {};
     } catch {
+      console.error('Chat API: Failed to parse JSON body. Raw body:', rawBody);
       return NextResponse.json(
         { error: 'Invalid or empty JSON body' },
         { status: 400, headers: corsHeaders }
       );
     }
 
-    const bodyObj = body as any;
+    // ── Normalize payload ───────────────────────────────────────────
+    // Accept camelCase, snake_case, and legacy field names from all callers.
+    const bot_id = (
+      bodyObj.botId || bodyObj.bot_id || bodyObj.bot
+    ) as string | undefined;
 
-    // Accept both naming conventions (camelCase from embed, snake_case from legacy callers)
-    const bot_id     = bodyObj.botId     || bodyObj.bot_id;
-    const session_id = bodyObj.sessionId || bodyObj.session_id;
-    const message_text = bodyObj.message || bodyObj.message_text;
+    const message_text = (
+      bodyObj.message || bodyObj.message_text || bodyObj.prompt || bodyObj.text
+    ) as string | undefined;
 
-    if (!bot_id || !session_id || !message_text) {
+    // Auto-generate sessionId if absent so widget sessions are never lost
+    const rawSessionId = bodyObj.sessionId || bodyObj.session_id || bodyObj.session;
+    const session_id: string = rawSessionId || crypto.randomUUID();
+
+    // Log the normalized payload for debugging
+    console.log('Chat API: Received payload →', {
+      bot_id: bot_id || '(missing)',
+      session_id,
+      message_text: message_text ? message_text.slice(0, 60) : '(missing)',
+      raw_keys: Object.keys(bodyObj),
+    });
+
+    if (!bot_id) {
+      console.error('Chat API: Missing botId. Full body:', JSON.stringify(bodyObj));
       return NextResponse.json(
-        { error: 'Missing required fields: botId, sessionId, message' },
+        { error: 'Missing required field: botId (or bot_id)' },
         { status: 400, headers: corsHeaders }
       );
     }
 
-    // ── Rate limit check ──────────────────────────────────────────────────────
-    if (isRateLimited(session_id)) {
+    if (!message_text || !message_text.trim()) {
+      console.error('Chat API: Missing message. Full body:', JSON.stringify(bodyObj));
+      return NextResponse.json(
+        { error: 'Missing required field: message (or message_text / prompt)' },
+        { status: 400, headers: corsHeaders }
+      );
+    }
+
+    // ── UUID validation ───────────────────────────────────────────────
+    // Supabase UUID columns reject non-UUID strings with a 22P02 error.
+    const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+    const safeSessionId = UUID_RE.test(session_id) ? session_id : crypto.randomUUID();
+    if (!UUID_RE.test(session_id)) {
+      console.warn('Chat API: session_id was not a valid UUID; generated new one:', safeSessionId);
+    }
+
+    // ── Admin client health-check ──────────────────────────────────────
+    // Verify the service-role key is present and looks like a JWT (eyJ...).
+    const svcKey = process.env.SUPABASE_SERVICE_ROLE_KEY || '';
+    if (!svcKey || !svcKey.startsWith('eyJ')) {
+      console.error(
+        'Chat API: SUPABASE_SERVICE_ROLE_KEY is missing or does not look like a JWT. ' +
+        'Go to Supabase → Project Settings → API → service_role secret and paste it into .env.local.'
+      );
+    }
+
+    // ── Rate limit check ───────────────────────────────────────────────
+    if (isRateLimited(safeSessionId)) {
       return NextResponse.json(
         { error: 'Too many requests. Please wait a moment before sending another message.' },
         { status: 429, headers: corsHeaders }
       );
     }
 
-    // ── Client disconnect early-exit ──────────────────────────────────────────
+    // ── Client disconnect early-exit ────────────────────────────────────
     if (request.signal.aborted) {
       return NextResponse.json({ error: 'Request aborted by client' }, { status: 499, headers: corsHeaders });
     }
 
     const now = new Date().toISOString();
 
-    // ── STEP 1: Upsert chat session (supabaseAdmin bypasses RLS for widget traffic) ──
-    const { error: sessionErr } = await supabaseAdmin
-      .from('chat_sessions')
-      .upsert(
-        {
-          id:                   session_id,
-          bot_id:               bot_id,
-          visitor_identifier:   'widget_visitor',
-          last_message_at:      now,
-        },
-        { onConflict: 'id' }
+    // Re-create per request so env vars are always fresh and auth options are explicit.
+    let db: ReturnType<typeof makeAdminClient>;
+    try {
+      db = makeAdminClient();
+    } catch (initErr: any) {
+      console.error('[Chat API] Admin client init failed:', initErr.message);
+      return NextResponse.json(
+        { error: initErr.message },
+        { status: 500, headers: corsHeaders }
       );
+    }
+
+    // ── STEP 1: Upsert chat session ──────────────────────────────────────────
+    // db uses the service-role key → bypasses RLS for widget traffic.
+    const sessionPayload = {
+      id:                 safeSessionId,
+      bot_id:             bot_id,
+      visitor_identifier: 'widget_visitor',
+      last_message_at:    now,
+    };
+    console.log('[Chat API] Upserting session →', sessionPayload);
+
+    const { error: sessionErr } = await db
+      .from('chat_sessions')
+      .upsert(sessionPayload, { onConflict: 'id' });
 
     if (sessionErr) {
-      console.error('Chat API: Session upsert error:', sessionErr.message);
+      console.error('[DB WRITE ERROR] Session Upsert Failed:', {
+        message: sessionErr.message,
+        code:    (sessionErr as any).code,
+        details: (sessionErr as any).details,
+        hint:    (sessionErr as any).hint,
+      });
+      return NextResponse.json(
+        { error: `Session Write Failed: ${sessionErr.message}` },
+        { status: 500, headers: corsHeaders }
+      );
     }
+    console.log('[Chat API] ✔ Session upserted:', safeSessionId);
 
     // ── STEP 2: Persist user message ─────────────────────────────────────────
-    const { error: userMsgErr } = await supabaseAdmin
+    // Schema column is message_text (NOT message) per supabase/schema.sql
+    const userMsgPayload = {
+      session_id:   safeSessionId,
+      bot_id:       bot_id,
+      sender:       'user' as const,
+      message_text: message_text.trim(),
+      created_at:   now,
+    };
+    console.log('[Chat API] Inserting user message →', {
+      ...userMsgPayload,
+      message_text: userMsgPayload.message_text.slice(0, 60),
+    });
+
+    const { error: userMsgErr } = await db
       .from('chat_messages')
-      .insert({
-        session_id:   session_id,
-        bot_id:       bot_id,
-        sender:       'user',
-        message_text: message_text,
-        created_at:   now,
-      });
+      .insert(userMsgPayload);
 
     if (userMsgErr) {
-      console.error('Chat API: User message insert error:', userMsgErr.message);
+      console.error('[DB WRITE ERROR] User Message Insert Failed:', {
+        message: userMsgErr.message,
+        code:    (userMsgErr as any).code,
+        details: (userMsgErr as any).details,
+        hint:    (userMsgErr as any).hint,
+      });
+      return NextResponse.json(
+        { error: `User Message Write Failed: ${userMsgErr.message}` },
+        { status: 500, headers: corsHeaders }
+      );
     }
+    console.log('[Chat API] ✔ User message inserted');
 
-    // ── STEP 3: Load bot data (cached or DB via admin client) ─────────────────
+    // ── STEP 3: Load bot data (cached or DB) ──────────────────────────────────────
     let botData = getCachedBot(bot_id);
 
     if (!botData) {
       try {
-        const { data, error: botErr } = await supabaseAdmin
+        const { data, error: botErr } = await db
           .from('bots')
           .select('*')
           .eq('id', bot_id)
           .maybeSingle();
 
         if (botErr) {
-          console.error('Chat API: Bot fetch error:', botErr.message);
+          console.error('[Chat API] Bot fetch error:', botErr.message);
           return NextResponse.json({ error: 'Failed to retrieve bot context.' }, { status: 500, headers: corsHeaders });
         }
 
         botData = data;
         if (botData) setCachedBot(bot_id, botData);
       } catch (dbErr) {
-        console.error('Chat API: Supabase connection failed:', dbErr);
+        console.error('[Chat API] Supabase connection failed:', dbErr);
         return NextResponse.json({ error: 'Database connection failed' }, { status: 500, headers: corsHeaders });
       }
     }
@@ -275,12 +392,12 @@ export async function POST(request: NextRequest) {
       botResponseText =
         "I understand! I've notified our support team. Please drop your email address below, along with any specific details about your request. Our team will review our chat history and get back to you directly as soon as possible!";
 
-      // Tag session as needing human (fire-and-forget)
-      supabaseAdmin
+      // Tag session as needing human (fire-and-forget, uses per-request db)
+      db
         .from('chat_sessions')
         .upsert(
           {
-            id:                 session_id,
+            id:                 safeSessionId,
             bot_id:             bot_id,
             visitor_identifier: 'widget_visitor',
             status:             'needs_human',
@@ -291,7 +408,7 @@ export async function POST(request: NextRequest) {
           { onConflict: 'id' }
         )
         .then(({ error }) => {
-          if (error) console.error('Chat API: Handoff session update error:', error.message);
+          if (error) console.error('[Chat API] Handoff session update error:', error.message);
         });
     } else {
       // ── STEP 5: Build system prompt with RAG context ───────────────────────
@@ -376,19 +493,34 @@ export async function POST(request: NextRequest) {
       }
     }
 
-    // ── STEP 7: Persist bot reply ─────────────────────────────────────────────
-    const { error: botMsgErr } = await supabaseAdmin
+    // ── STEP 7: Persist bot reply ──────────────────────────────────────────
+    const botMsgPayload = {
+      session_id:   safeSessionId,
+      bot_id:       bot_id,
+      sender:       'bot' as const,
+      message_text: botResponseText,
+      created_at:   new Date().toISOString(),
+    };
+    console.log('[Chat API] Inserting bot reply →', {
+      ...botMsgPayload,
+      message_text: botMsgPayload.message_text.slice(0, 60),
+    });
+
+    const { error: botMsgErr } = await db
       .from('chat_messages')
-      .insert({
-        session_id:   session_id,
-        bot_id:       bot_id,
-        sender:       'bot',
-        message_text: botResponseText,
-        created_at:   new Date().toISOString(),
-      });
+      .insert(botMsgPayload);
 
     if (botMsgErr) {
-      console.error('Chat API: Bot message insert error:', botMsgErr.message);
+      console.error('[DB WRITE ERROR] Bot Reply Insert Failed:', {
+        message: botMsgErr.message,
+        code:    (botMsgErr as any).code,
+        details: (botMsgErr as any).details,
+        hint:    (botMsgErr as any).hint,
+      });
+      // Don't block the response — the user already got their answer.
+      // Log the error and continue to return the AI response.
+    } else {
+      console.log('[Chat API] ✔ Bot reply inserted');
     }
 
     return NextResponse.json({ response: botResponseText }, { headers: corsHeaders });
