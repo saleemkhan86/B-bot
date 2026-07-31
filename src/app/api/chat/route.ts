@@ -318,22 +318,43 @@ export async function POST(request: NextRequest) {
     console.log('[Chat API] ✔ Session upserted:', safeSessionId);
 
     // ── STEP 2: Persist user message ─────────────────────────────────────────
-    // Schema column is message_text (NOT message) per supabase/schema.sql
+    // Include both `message` and `message_text` so the insert succeeds
+    // regardless of which column name the DB schema uses.
+    const trimmedMessage = message_text.trim();
     const userMsgPayload = {
       session_id:   safeSessionId,
       bot_id:       bot_id,
       sender:       'user' as const,
-      message_text: message_text.trim(),
+      message_text: trimmedMessage, // schema.sql column name
+      message:      trimmedMessage, // fallback if column was named differently
       created_at:   now,
     };
     console.log('[Chat API] Inserting user message →', {
-      ...userMsgPayload,
-      message_text: userMsgPayload.message_text.slice(0, 60),
+      session_id:   userMsgPayload.session_id,
+      bot_id:       userMsgPayload.bot_id,
+      sender:       userMsgPayload.sender,
+      message_text: trimmedMessage.slice(0, 60),
     });
 
-    const { error: userMsgErr } = await db
+    let { error: userMsgErr } = await db
       .from('chat_messages')
       .insert(userMsgPayload);
+
+    // If PostgREST rejects the payload due to an unrecognised column (schema cache
+    // mismatch), retry with only the alternate column name.
+    if (userMsgErr && (userMsgErr.message.includes('schema cache') || userMsgErr.message.includes('column') || (userMsgErr as any).code === 'PGRST204')) {
+      console.warn('[Chat API] Dual-column insert rejected, retrying with message only:', userMsgErr.message);
+      const fallback = await db
+        .from('chat_messages')
+        .insert({
+          session_id:   safeSessionId,
+          bot_id:       bot_id,
+          sender:       'user' as const,
+          message:      trimmedMessage,
+          created_at:   now,
+        });
+      userMsgErr = fallback.error;
+    }
 
     if (userMsgErr) {
       console.error('[DB WRITE ERROR] User Message Insert Failed:', {
@@ -498,17 +519,34 @@ export async function POST(request: NextRequest) {
       session_id:   safeSessionId,
       bot_id:       bot_id,
       sender:       'bot' as const,
-      message_text: botResponseText,
+      message_text: botResponseText, // schema.sql column name
+      message:      botResponseText, // fallback if column was named differently
       created_at:   new Date().toISOString(),
     };
     console.log('[Chat API] Inserting bot reply →', {
-      ...botMsgPayload,
-      message_text: botMsgPayload.message_text.slice(0, 60),
+      session_id: botMsgPayload.session_id,
+      sender:     botMsgPayload.sender,
+      message_text: botResponseText.slice(0, 60),
     });
 
-    const { error: botMsgErr } = await db
+    let { error: botMsgErr } = await db
       .from('chat_messages')
       .insert(botMsgPayload);
+
+    // Schema-cache fallback: retry with only the alternate column name
+    if (botMsgErr && (botMsgErr.message.includes('schema cache') || botMsgErr.message.includes('column') || (botMsgErr as any).code === 'PGRST204')) {
+      console.warn('[Chat API] Bot reply dual-column insert rejected, retrying with message only:', botMsgErr.message);
+      const fallback = await db
+        .from('chat_messages')
+        .insert({
+          session_id: safeSessionId,
+          bot_id:     bot_id,
+          sender:     'bot' as const,
+          message:    botResponseText,
+          created_at: new Date().toISOString(),
+        });
+      botMsgErr = fallback.error;
+    }
 
     if (botMsgErr) {
       console.error('[DB WRITE ERROR] Bot Reply Insert Failed:', {
@@ -518,7 +556,6 @@ export async function POST(request: NextRequest) {
         hint:    (botMsgErr as any).hint,
       });
       // Don't block the response — the user already got their answer.
-      // Log the error and continue to return the AI response.
     } else {
       console.log('[Chat API] ✔ Bot reply inserted');
     }
