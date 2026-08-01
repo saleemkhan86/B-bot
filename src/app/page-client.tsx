@@ -702,9 +702,12 @@ export default function Dashboard() {
 
               {/* Stat Cards */}
               <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-5">
-                <div className="bg-white dark:bg-[#111] p-6 rounded-2xl border border-gray-100 dark:border-gray-800/80 shadow-sm">
+                <div 
+                  onClick={() => setActiveTab("logs")}
+                  className="bg-white dark:bg-[#111] p-6 rounded-2xl border border-gray-100 dark:border-gray-800/80 shadow-sm hover:border-indigo-500/50 hover:shadow-md transition-all cursor-pointer group"
+                >
                   <div className="flex items-center justify-between mb-4">
-                    <div className="w-12 h-12 rounded-xl bg-indigo-500/10 flex items-center justify-center">
+                    <div className="w-12 h-12 rounded-xl bg-indigo-500/10 flex items-center justify-center group-hover:bg-indigo-500/20 transition-colors">
                       <MessageSquareText className="w-6 h-6 text-indigo-500" />
                     </div>
                     <span className="text-xs font-semibold text-emerald-500 bg-emerald-500/10 px-2 py-1 rounded-full">Live</span>
@@ -715,9 +718,12 @@ export default function Dashboard() {
                   </div>
                 </div>
 
-                <div className="bg-white dark:bg-[#111] p-6 rounded-2xl border border-gray-100 dark:border-gray-800/80 shadow-sm">
+                <div 
+                  onClick={() => setActiveTab("logs")}
+                  className="bg-white dark:bg-[#111] p-6 rounded-2xl border border-gray-100 dark:border-gray-800/80 shadow-sm hover:border-indigo-500/50 hover:shadow-md transition-all cursor-pointer group"
+                >
                   <div className="flex items-center justify-between mb-4">
-                    <div className="w-12 h-12 rounded-xl bg-purple-500/10 flex items-center justify-center">
+                    <div className="w-12 h-12 rounded-xl bg-purple-500/10 flex items-center justify-center group-hover:bg-purple-500/20 transition-colors">
                       <Activity className="w-6 h-6 text-purple-500" />
                     </div>
                     <span className="text-xs font-semibold text-emerald-500 bg-emerald-500/10 px-2 py-1 rounded-full">Live</span>
@@ -728,9 +734,20 @@ export default function Dashboard() {
                   </div>
                 </div>
 
-                <div className="bg-white dark:bg-[#111] p-6 rounded-2xl border border-gray-100 dark:border-gray-800/80 shadow-sm">
+                <div 
+                  onClick={() => {
+                    setLogSearchQuery("");
+                    // Select first session that has status needs_human or priority if any
+                    const handoffSess = chatSessions.find(s => s.priority || s.status === "needs_human");
+                    if (handoffSess) {
+                      setSelectedSessionId(handoffSess.id);
+                    }
+                    setActiveTab("logs");
+                  }}
+                  className="bg-white dark:bg-[#111] p-6 rounded-2xl border border-gray-100 dark:border-gray-800/80 shadow-sm hover:border-rose-500/50 hover:shadow-md transition-all cursor-pointer group"
+                >
                   <div className="flex items-center justify-between mb-4">
-                    <div className="w-12 h-12 rounded-xl bg-rose-500/10 flex items-center justify-center">
+                    <div className="w-12 h-12 rounded-xl bg-rose-500/10 flex items-center justify-center group-hover:bg-rose-500/20 transition-colors">
                       <ShieldAlert className="w-6 h-6 text-rose-500" />
                     </div>
                     <span className="text-xs font-semibold text-rose-500 bg-rose-500/10 px-2 py-1 rounded-full">Priority</span>

@@ -53,40 +53,31 @@ export async function GET(req: NextRequest, { params }: RouteParams) {
     }
 
     // 4. Fetch recent chat messages to aggregate message volume over time
-    const { data: recentMessages } = await supabaseAdmin
+    const { data: rawMessages, error: rawMsgErr } = await supabaseAdmin
       .from('chat_messages')
       .select('created_at')
-      .eq('bot_id', botId)
-      .order('created_at', { ascending: true })
-      .limit(500);
+      .eq('bot_id', botId);
 
-    // Aggregate messages by day/hour for chart display
-    const volumeMap = new Map<string, number>();
-
-    // Generate last 7 days keys
-    const days: string[] = [];
-    for (let i = 6; i >= 0; i--) {
-      const d = new Date();
-      d.setDate(d.getDate() - i);
-      const label = d.toLocaleDateString('en-US', { weekday: 'short', month: 'short', day: 'numeric' });
-      days.push(label);
-      volumeMap.set(label, 0);
+    if (rawMsgErr) {
+      console.warn('Analytics volume query issue:', rawMsgErr);
     }
 
-    if (recentMessages && recentMessages.length > 0) {
-      recentMessages.forEach((msg) => {
-        const d = new Date(msg.created_at);
-        const label = d.toLocaleDateString('en-US', { weekday: 'short', month: 'short', day: 'numeric' });
-        if (volumeMap.has(label)) {
-          volumeMap.set(label, (volumeMap.get(label) || 0) + 1);
-        }
-      });
-    }
+    // Group message count by date (YYYY-MM-DD)
+    const volumeMap: Record<string, number> = {};
+    (rawMessages || []).forEach((msg) => {
+      if (msg.created_at) {
+        const dateKey = new Date(msg.created_at).toISOString().split('T')[0];
+        volumeMap[dateKey] = (volumeMap[dateKey] || 0) + 1;
+      }
+    });
 
-    const volumeOverTime = days.map((day) => ({
-      date: day,
-      count: volumeMap.get(day) || 0,
-    }));
+    // Convert map to array for chart components, sorted by date ascending
+    const volumeOverTime = Object.entries(volumeMap)
+      .map(([date, count]) => ({
+        date,
+        count,
+      }))
+      .sort((a, b) => a.date.localeCompare(b.date));
 
     const avgMessagesPerSession = totalConversations && totalConversations > 0 
       ? Math.round(((totalMessages || 0) / totalConversations) * 10) / 10 
