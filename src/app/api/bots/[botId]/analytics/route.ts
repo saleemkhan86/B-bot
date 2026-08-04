@@ -52,32 +52,112 @@ export async function GET(req: NextRequest, { params }: RouteParams) {
       console.warn('Analytics query issue:', { convErr, msgErr, handoffErr });
     }
 
-    // 4. Fetch recent chat messages to aggregate message volume over time
+    // 4. Fetch recent chat messages and sessions to aggregate daily volume
     const { data: rawMessages, error: rawMsgErr } = await supabaseAdmin
       .from('chat_messages')
       .select('created_at')
       .eq('bot_id', botId);
 
-    if (rawMsgErr) {
-      console.warn('Analytics volume query issue:', rawMsgErr);
+    const { data: rawSessions, error: rawSessErr } = await supabaseAdmin
+      .from('chat_sessions')
+      .select('created_at, last_message_at, updated_at, priority, status')
+      .eq('bot_id', botId);
+
+    if (rawMsgErr || rawSessErr) {
+      console.warn('Analytics volume query issues:', { rawMsgErr, rawSessErr });
     }
 
-    // Group message count by date (YYYY-MM-DD)
-    const volumeMap: Record<string, number> = {};
+    const messagesMap: Record<string, number> = {};
     (rawMessages || []).forEach((msg) => {
       if (msg.created_at) {
         const dateKey = new Date(msg.created_at).toISOString().split('T')[0];
-        volumeMap[dateKey] = (volumeMap[dateKey] || 0) + 1;
+        messagesMap[dateKey] = (messagesMap[dateKey] || 0) + 1;
       }
     });
 
-    // Convert map to array for chart components, sorted by date ascending
-    const volumeOverTime = Object.entries(volumeMap)
-      .map(([date, count]) => ({
-        date,
-        count,
-      }))
-      .sort((a, b) => a.date.localeCompare(b.date));
+    const conversationsMap: Record<string, number> = {};
+    (rawSessions || []).forEach((sess) => {
+      if (sess.created_at) {
+        const dateKey = new Date(sess.created_at).toISOString().split('T')[0];
+        conversationsMap[dateKey] = (conversationsMap[dateKey] || 0) + 1;
+      }
+    });
+
+    const liveSessionsMap: Record<string, number> = {};
+    (rawSessions || []).forEach((sess) => {
+      const dates = new Set<string>();
+      if (sess.created_at) dates.add(new Date(sess.created_at).toISOString().split('T')[0]);
+      if (sess.last_message_at) dates.add(new Date(sess.last_message_at).toISOString().split('T')[0]);
+      if (sess.updated_at) dates.add(new Date(sess.updated_at).toISOString().split('T')[0]);
+      dates.forEach((d) => {
+        liveSessionsMap[d] = (liveSessionsMap[d] || 0) + 1;
+      });
+    });
+
+    const handoffsMap: Record<string, number> = {};
+    (rawSessions || []).forEach((sess) => {
+      const isHandoff = sess.priority === true || sess.status === 'needs_human';
+      if (isHandoff) {
+        const dates = new Set<string>();
+        if (sess.created_at) dates.add(new Date(sess.created_at).toISOString().split('T')[0]);
+        if (sess.updated_at) dates.add(new Date(sess.updated_at).toISOString().split('T')[0]);
+        dates.forEach((d) => {
+          handoffsMap[d] = (handoffsMap[d] || 0) + 1;
+        });
+      }
+    });
+
+    const allDates = Array.from(
+      new Set([
+        ...Object.keys(messagesMap),
+        ...Object.keys(conversationsMap),
+        ...Object.keys(liveSessionsMap),
+        ...Object.keys(handoffsMap),
+      ])
+    ).sort();
+
+    const liveSessionsHistory: { date: string; count: number }[] = [];
+    const conversationsHistory: { date: string; count: number }[] = [];
+    const messagesHistory: { date: string; count: number }[] = [];
+    const handoffsHistory: { date: string; count: number }[] = [];
+    const avgMessagesPerSessionHistory: { date: string; count: number }[] = [];
+    const messageVolumeHistory: { date: string; messages: number; conversations: number }[] = [];
+    const volumeOverTime: { date: string; messages: number; conversations: number; count: number }[] = [];
+
+    const todayStr = new Date().toISOString().split('T')[0];
+    let minDateStr = allDates.length > 0 ? allDates[0] : '';
+    if (!minDateStr) {
+      const sevenDaysAgo = new Date();
+      sevenDaysAgo.setUTCDate(sevenDaysAgo.getUTCDate() - 6);
+      minDateStr = sevenDaysAgo.toISOString().split('T')[0];
+    }
+
+    let current = new Date(minDateStr + 'T00:00:00Z');
+    const limit = new Date(todayStr + 'T00:00:00Z');
+
+    while (current <= limit) {
+      const dateKey = current.toISOString().split('T')[0];
+      const msgCount = messagesMap[dateKey] || 0;
+      const convCount = conversationsMap[dateKey] || 0;
+      const liveCount = liveSessionsMap[dateKey] || 0;
+      const handoffCount = handoffsMap[dateKey] || 0;
+      const avgMsgs = convCount > 0 ? Math.round((msgCount / convCount) * 10) / 10 : 0;
+
+      liveSessionsHistory.push({ date: dateKey, count: liveCount });
+      conversationsHistory.push({ date: dateKey, count: convCount });
+      messagesHistory.push({ date: dateKey, count: msgCount });
+      handoffsHistory.push({ date: dateKey, count: handoffCount });
+      avgMessagesPerSessionHistory.push({ date: dateKey, count: avgMsgs });
+      messageVolumeHistory.push({ date: dateKey, messages: msgCount, conversations: convCount });
+      volumeOverTime.push({
+        date: dateKey,
+        messages: msgCount,
+        conversations: convCount,
+        count: msgCount,
+      });
+
+      current.setUTCDate(current.getUTCDate() + 1);
+    }
 
     const avgMessagesPerSession = totalConversations && totalConversations > 0 
       ? Math.round(((totalMessages || 0) / totalConversations) * 10) / 10 
@@ -90,6 +170,12 @@ export async function GET(req: NextRequest, { params }: RouteParams) {
         handoffCount: handoffCount || 0,
         avgMessagesPerSession,
         volumeOverTime,
+        liveSessionsHistory,
+        conversationsHistory,
+        messagesHistory,
+        handoffsHistory,
+        avgMessagesPerSessionHistory,
+        messageVolumeHistory,
       }
     });
   } catch (err: unknown) {

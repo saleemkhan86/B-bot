@@ -4,6 +4,15 @@ import { useState, useEffect, useCallback } from "react";
 import { useRouter } from "next/navigation";
 import { createClient } from "@/utils/supabase/client";
 import type { User as SupabaseUser } from "@supabase/supabase-js";
+import {
+  AreaChart,
+  Area,
+  XAxis,
+  YAxis,
+  CartesianGrid,
+  Tooltip,
+  ResponsiveContainer,
+} from "recharts";
 import { 
   Bot, 
   LayoutDashboard, 
@@ -60,12 +69,30 @@ interface BotRecord {
   created_at: string;
 }
 
+interface HistoryPoint {
+  date: string;
+  count: number;
+}
+
+interface VolumePoint {
+  date: string;
+  messages: number;
+  conversations: number;
+  count: number;
+}
+
 interface AnalyticsData {
   totalConversations: number;
   totalMessages: number;
   handoffCount: number;
   avgMessagesPerSession: number;
-  volumeOverTime: { date: string; count: number }[];
+  volumeOverTime: VolumePoint[];
+  liveSessionsHistory: HistoryPoint[];
+  conversationsHistory: HistoryPoint[];
+  messagesHistory: HistoryPoint[];
+  handoffsHistory: HistoryPoint[];
+  avgMessagesPerSessionHistory: HistoryPoint[];
+  messageVolumeHistory: { date: string; messages: number; conversations: number }[];
 }
 
 interface LogMessage {
@@ -155,6 +182,12 @@ export default function Dashboard() {
     handoffCount: 0,
     avgMessagesPerSession: 0,
     volumeOverTime: [],
+    liveSessionsHistory: [],
+    conversationsHistory: [],
+    messagesHistory: [],
+    handoffsHistory: [],
+    avgMessagesPerSessionHistory: [],
+    messageVolumeHistory: [],
   });
   const [loadingAnalytics, setLoadingAnalytics] = useState(false);
 
@@ -771,46 +804,140 @@ export default function Dashboard() {
                 </div>
               </div>
 
-              {/* Message Volume Over Time Chart */}
-              <div className="bg-white dark:bg-[#111] p-6 rounded-2xl border border-gray-100 dark:border-gray-800/80 shadow-sm">
-                <div className="flex items-center justify-between mb-6">
+              {/* ── Graph Row: 4 Mini Sparkline Cards ──────────────────────── */}
+              <div className="grid grid-cols-1 sm:grid-cols-2 xl:grid-cols-4 gap-5">
+                <SparklineCard
+                  title="Live Sessions"
+                  gradientId="gradLive"
+                  strokeColor="#6366f1"
+                  data={analytics.liveSessionsHistory}
+                  emptyLabel="No session data"
+                />
+                <SparklineCard
+                  title="Conversations / Day"
+                  gradientId="gradConversations"
+                  strokeColor="#8b5cf6"
+                  data={analytics.conversationsHistory}
+                  emptyLabel="No conversation data"
+                />
+                <SparklineCard
+                  title="Messages / Day"
+                  gradientId="gradMessages"
+                  strokeColor="#6366f1"
+                  data={analytics.messagesHistory}
+                  emptyLabel="No message data"
+                />
+                <SparklineCard
+                  title="Human Handoffs"
+                  gradientId="gradHandoffs"
+                  strokeColor="#f43f5e"
+                  data={analytics.handoffsHistory}
+                  emptyLabel="No handoff data"
+                />
+              </div>
+
+              {/* ── Graph 5: Full-Width Main Area Chart ────────────────────── */}
+              <div className="bg-[#0d0d14] rounded-2xl border border-gray-800/60 shadow-lg overflow-hidden">
+                <div className="px-6 pt-6 pb-2 flex flex-col sm:flex-row sm:items-center justify-between gap-2">
                   <div>
-                    <h2 className="text-lg font-semibold text-gray-900 dark:text-white">Message Volume Over Time</h2>
-                    <p className="text-xs text-gray-500 dark:text-gray-400">Activity trends for active bot</p>
+                    <h2 className="text-base font-semibold text-white">Message Volume &amp; Session Activity</h2>
+                    <p className="text-xs text-gray-500 mt-0.5">Daily messages and conversations over full history</p>
+                  </div>
+                  <div className="flex items-center gap-4 text-xs text-gray-400">
+                    <span className="flex items-center gap-1.5">
+                      <span className="inline-block w-3 h-0.5 rounded-full bg-indigo-500" />
+                      Messages
+                    </span>
+                    <span className="flex items-center gap-1.5">
+                      <span className="inline-block w-3 h-0.5 rounded-full bg-purple-400" />
+                      Conversations
+                    </span>
                   </div>
                 </div>
-                {analytics.volumeOverTime.length === 0 ? (
-                  <div className="h-48 flex items-center justify-center text-gray-400 text-sm">
-                    No chat activity recorded yet. Deploy your assistant widget to begin tracking volume!
+                {analytics.messageVolumeHistory.length === 0 ? (
+                  <div className="h-56 flex items-center justify-center text-gray-500 text-sm">
+                    No chat activity recorded yet. Deploy your assistant widget to begin tracking volume.
                   </div>
                 ) : (
-                  <div>
-                    <div className="h-56 flex items-end space-x-3 w-full">
-                      {analytics.volumeOverTime.map((item, idx) => {
-                        const maxCount = Math.max(...analytics.volumeOverTime.map((v) => v.count), 1);
-                        const pct = Math.max(Math.round((item.count / maxCount) * 100), 8);
-                        return (
-                          <div key={idx} className="flex-1 flex flex-col items-center group">
-                            <div className="w-full bg-indigo-500/10 rounded-t-xl relative h-full flex items-end">
-                              <div
-                                className="w-full bg-indigo-600 dark:bg-indigo-500 rounded-t-xl transition-all duration-300 group-hover:bg-indigo-400"
-                                style={{ height: `${pct}%` }}
-                              />
-                            </div>
-                            <span className="text-[11px] font-medium text-gray-500 mt-2 truncate w-full text-center">
-                              {item.date}
-                            </span>
-                            <span className="text-[10px] text-gray-400 font-semibold">{item.count}</span>
-                          </div>
-                        );
-                      })}
-                    </div>
+                  <div className="px-2 pb-4">
+                    <ResponsiveContainer width="100%" height={260}>
+                      <AreaChart
+                        data={analytics.messageVolumeHistory}
+                        margin={{ top: 10, right: 16, left: 0, bottom: 0 }}
+                      >
+                        <defs>
+                          <linearGradient id="mainGradMessages" x1="0" y1="0" x2="0" y2="1">
+                            <stop offset="0%" stopColor="#6366f1" stopOpacity={0.45} />
+                            <stop offset="100%" stopColor="#6366f1" stopOpacity={0} />
+                          </linearGradient>
+                          <linearGradient id="mainGradConversations" x1="0" y1="0" x2="0" y2="1">
+                            <stop offset="0%" stopColor="#a78bfa" stopOpacity={0.3} />
+                            <stop offset="100%" stopColor="#a78bfa" stopOpacity={0} />
+                          </linearGradient>
+                        </defs>
+                        <CartesianGrid strokeDasharray="3 3" stroke="#1f2037" vertical={false} />
+                        <XAxis
+                          dataKey="date"
+                          tick={{ fill: "#6b7280", fontSize: 11 }}
+                          tickLine={false}
+                          axisLine={false}
+                          tickFormatter={(v: string) => {
+                            const d = new Date(v + "T00:00:00Z");
+                            return d.toLocaleDateString("en-US", { month: "short", day: "numeric" });
+                          }}
+                          interval="preserveStartEnd"
+                          minTickGap={40}
+                        />
+                        <YAxis
+                          tick={{ fill: "#6b7280", fontSize: 11 }}
+                          tickLine={false}
+                          axisLine={false}
+                          width={32}
+                        />
+                        <Tooltip
+                          contentStyle={{
+                            backgroundColor: "#16161f",
+                            border: "1px solid #2d2d3d",
+                            borderRadius: "10px",
+                            fontSize: "12px",
+                            color: "#e2e8f0",
+                          }}
+                          labelFormatter={(v: string) =>
+                            new Date(v + "T00:00:00Z").toLocaleDateString("en-US", {
+                              weekday: "short",
+                              month: "short",
+                              day: "numeric",
+                            })
+                          }
+                          cursor={{ stroke: "#6366f1", strokeWidth: 1, strokeDasharray: "4 4" }}
+                        />
+                        <Area
+                          type="monotone"
+                          dataKey="messages"
+                          stroke="#6366f1"
+                          strokeWidth={2}
+                          fill="url(#mainGradMessages)"
+                          dot={false}
+                          activeDot={{ r: 4, fill: "#6366f1", stroke: "#0d0d14", strokeWidth: 2 }}
+                        />
+                        <Area
+                          type="monotone"
+                          dataKey="conversations"
+                          stroke="#a78bfa"
+                          strokeWidth={1.5}
+                          fill="url(#mainGradConversations)"
+                          dot={false}
+                          activeDot={{ r: 3, fill: "#a78bfa", stroke: "#0d0d14", strokeWidth: 2 }}
+                        />
+                      </AreaChart>
+                    </ResponsiveContainer>
                   </div>
                 )}
               </div>
+
             </div>
           )}
-
+          {/* MODULE 2: ASSISTANT CONFIGURATION TAB (Factory Settings)         */}
           {/* ================================================================= */}
           {/* MODULE 2: ASSISTANT CONFIGURATION TAB (Factory Settings)         */}
           {/* ================================================================= */}
@@ -1721,6 +1848,59 @@ export default function Dashboard() {
         </div>
       )}
 
+    </div>
+  );
+}
+
+// ── SparklineCard: mini area chart embedded in a stat card ──────────────────
+interface SparklineCardProps {
+  title: string;
+  gradientId: string;
+  strokeColor: string;
+  data: { date: string; count: number }[];
+  emptyLabel: string;
+}
+
+function SparklineCard({ title, gradientId, strokeColor, data, emptyLabel }: SparklineCardProps) {
+  return (
+    <div className="bg-[#0d0d14] rounded-2xl border border-gray-800/60 shadow-sm p-4 flex flex-col gap-2">
+      <p className="text-xs font-semibold text-gray-400 uppercase tracking-wider">{title}</p>
+      {data.length === 0 ? (
+        <div className="h-16 flex items-center justify-center text-gray-600 text-[11px]">{emptyLabel}</div>
+      ) : (
+        <ResponsiveContainer width="100%" height={64}>
+          <AreaChart data={data} margin={{ top: 2, right: 2, left: 0, bottom: 0 }}>
+            <defs>
+              <linearGradient id={gradientId} x1="0" y1="0" x2="0" y2="1">
+                <stop offset="0%" stopColor={strokeColor} stopOpacity={0.4} />
+                <stop offset="100%" stopColor={strokeColor} stopOpacity={0} />
+              </linearGradient>
+            </defs>
+            <Tooltip
+              contentStyle={{
+                backgroundColor: "#16161f",
+                border: "1px solid #2d2d3d",
+                borderRadius: "8px",
+                fontSize: "11px",
+                color: "#e2e8f0",
+              }}
+              labelFormatter={(v: string) =>
+                new Date(v + "T00:00:00Z").toLocaleDateString("en-US", { month: "short", day: "numeric" })
+              }
+              cursor={false}
+            />
+            <Area
+              type="monotone"
+              dataKey="count"
+              stroke={strokeColor}
+              strokeWidth={1.5}
+              fill={`url(#${gradientId})`}
+              dot={false}
+              activeDot={{ r: 3, fill: strokeColor, strokeWidth: 0 }}
+            />
+          </AreaChart>
+        </ResponsiveContainer>
+      )}
     </div>
   );
 }

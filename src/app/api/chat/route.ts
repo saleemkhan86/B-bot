@@ -146,7 +146,10 @@ async function fetchBotContext(supabase: any, botId: string, queryText: string):
           });
 
           if (!rpcError && matchedDocs && matchedDocs.length > 0) {
-            retrievedContext = matchedDocs.map((doc: any) => doc.content).filter(Boolean).join('\n\n');
+            retrievedContext = matchedDocs
+              .map((doc: any) => doc.content || doc.text || doc.scraped_text)
+              .filter(Boolean)
+              .join('\n\n');
           }
         }
       } catch (embErr) {
@@ -157,12 +160,15 @@ async function fetchBotContext(supabase: any, botId: string, queryText: string):
     if (!retrievedContext) {
       const { data: chunks, error: dbError } = await supabase
         .from('website_data')
-        .select('content')
+        .select('content, text, scraped_text')
         .eq('bot_id', botId)
         .limit(5);
 
       if (!dbError && chunks && chunks.length > 0) {
-        retrievedContext = chunks.map((c: any) => c.content).filter(Boolean).join('\n\n');
+        retrievedContext = chunks
+          .map((c: any) => c.content || c.text || c.scraped_text)
+          .filter(Boolean)
+          .join('\n\n');
       }
     }
   } catch (err) {
@@ -306,7 +312,7 @@ export async function POST(request: NextRequest) {
         "I understand! I've notified our support team. Please drop your email address below, along with any specific details about your request. Our team will review our chat history and get back to you directly as soon as possible!";
 
       // Mark session as needing human intervention
-      db.from('chat_sessions')
+      const { error: handoffErr } = await db.from('chat_sessions')
         .upsert(
           {
             id: safeSessionId,
@@ -319,14 +325,33 @@ export async function POST(request: NextRequest) {
             ...(capturedEmail ? { user_email: capturedEmail } : {}),
           },
           { onConflict: 'id' }
-        )
-        .then(({ error }) => {
-          if (error) console.error('[Chat API] Handoff session update error:', error.message);
-        });
+        );
+      if (handoffErr) {
+        console.error('[Chat API] Handoff session update error:', handoffErr.message);
+      }
     } else {
       // 9. Generate AI Response via Groq
       const supabase = await createClient();
       const retrievedRagContext = await fetchBotContext(supabase, bot_id, trimmedMessage);
+
+      // Fetch the last 10 messages from chat_messages for safeSessionId
+      const { data: dbMessages } = await db
+        .from('chat_messages')
+        .select('sender, message, message_text')
+        .eq('session_id', safeSessionId)
+        .order('created_at', { ascending: false });
+
+      let historyMessages = dbMessages || [];
+      // Skip the current user message if it is already present in the retrieved records
+      if (
+        historyMessages.length > 0 &&
+        historyMessages[0].sender === 'user' &&
+        (historyMessages[0].message === trimmedMessage || historyMessages[0].message_text === trimmedMessage)
+      ) {
+        historyMessages = historyMessages.slice(1);
+      }
+      // Take the last 10 messages and reverse to ascending order
+      const history = historyMessages.slice(0, 10).reverse();
 
       const hasValidWebsiteData =
         botData?.website_data &&
@@ -358,6 +383,11 @@ export async function POST(request: NextRequest) {
         );
       }
 
+      const historyMsgObjects = history.map((msg: any) => ({
+        role: msg.sender === 'bot' ? 'assistant' : 'user',
+        content: msg.message || msg.message_text || '',
+      }));
+
       try {
         const groqResponse = await fetch(GROQ_API_URL, {
           method: 'POST',
@@ -369,6 +399,7 @@ export async function POST(request: NextRequest) {
             model: activeModel,
             messages: [
               { role: 'system', content: systemPrompt },
+              ...historyMsgObjects,
               { role: 'user', content: trimmedMessage },
             ],
             temperature: activeTemp,
