@@ -44,7 +44,11 @@ import {
   Sliders,
   ShieldAlert,
   Mail,
-  Zap
+  Zap,
+  UserCheck,
+  UserX,
+  Send,
+  Headphones,
 } from "lucide-react";
 
 // Navigation Tabs
@@ -97,7 +101,7 @@ interface AnalyticsData {
 
 interface LogMessage {
   id: string;
-  sender: "user" | "bot";
+  sender: "user" | "bot" | "agent";
   message_text: string;
   created_at: string;
 }
@@ -105,7 +109,7 @@ interface LogMessage {
 interface LogSession {
   id: string;
   visitor: string;
-  status: string;
+  status: string; // 'active' | 'needs_human' | 'human_takeover' | 'resolved'
   priority: boolean;
   user_email?: string | null;
   last_message_at: string;
@@ -196,6 +200,11 @@ export default function Dashboard() {
   const [selectedSessionId, setSelectedSessionId] = useState<string>("");
   const [loadingLogs, setLoadingLogs] = useState(false);
   const [logSearchQuery, setLogSearchQuery] = useState("");
+
+  // Human Agent Takeover State (Module 4)
+  const [togglingTakeover, setTogglingTakeover] = useState(false);
+  const [agentReplyText, setAgentReplyText] = useState("");
+  const [sendingAgentReply, setSendingAgentReply] = useState(false);
 
   // Deployment code state
   const [copiedCode, setCopiedCode] = useState(false);
@@ -523,6 +532,65 @@ export default function Dashboard() {
       setUploadMessage({ type: "error", text: msg });
     } finally {
       setUploading(false);
+    }
+  };
+
+  // Toggle human agent takeover for selected session
+  const handleTakeControl = async (sessionId: string, currentStatus: string) => {
+    if (!sessionId) return;
+    setTogglingTakeover(true);
+    const newStatus = currentStatus === "human_takeover" ? "active" : "human_takeover";
+    try {
+      const res = await fetch(`/api/bots/${currentBotId}/sessions/${sessionId}/takeover`, {
+        method: "PATCH",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ status: newStatus }),
+      });
+      const data = await res.json();
+      if (res.ok && !data.error) {
+        setChatSessions((prev) =>
+          prev.map((s) => (s.id === sessionId ? { ...s, status: newStatus } : s))
+        );
+      } else {
+        console.error("Takeover toggle failed:", data.error);
+      }
+    } catch (err) {
+      console.error("Takeover request error:", err);
+    } finally {
+      setTogglingTakeover(false);
+    }
+  };
+
+  // Send a manual agent reply into the session
+  const handleAgentReply = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!selectedSessionId || !agentReplyText.trim() || !currentBotId) return;
+    setSendingAgentReply(true);
+    const trimmed = agentReplyText.trim();
+    try {
+      const res = await fetch(`/api/bots/${currentBotId}/sessions/${selectedSessionId}/agent-reply`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ message: trimmed }),
+      });
+      const data = await res.json();
+      if (res.ok && !data.error && data.message) {
+        // Optimistically append to local session messages
+        setChatSessions((prev) =>
+          prev.map((s) =>
+            s.id === selectedSessionId
+              ? { ...s, messages: [...s.messages, data.message], last_message_at: data.message.created_at }
+              : s
+          )
+        );
+        setAgentReplyText("");
+      } else {
+        console.error("Agent reply failed:", data.error);
+      }
+    } catch (err) {
+      console.error("Agent reply request error:", err);
+    } finally {
+      setSendingAgentReply(false);
     }
   };
 
@@ -855,15 +923,15 @@ export default function Dashboard() {
                   </div>
                 </div>
                 {analytics.messageVolumeHistory.length === 0 ? (
-                  <div className="h-56 flex items-center justify-center text-gray-500 text-sm">
+                  <div className="min-h-[350px] flex items-center justify-center text-gray-500 text-sm">
                     No chat activity recorded yet. Deploy your assistant widget to begin tracking volume.
                   </div>
                 ) : (
-                  <div className="px-2 pb-4">
-                    <ResponsiveContainer width="100%" height={260}>
+                  <div className="px-2 pb-6">
+                    <ResponsiveContainer width="100%" height={350}>
                       <AreaChart
                         data={analytics.messageVolumeHistory}
-                        margin={{ top: 10, right: 16, left: 0, bottom: 0 }}
+                        margin={{ top: 16, right: 20, left: 0, bottom: 0 }}
                       >
                         <defs>
                           <linearGradient id="mainGradMessages" x1="0" y1="0" x2="0" y2="1">
@@ -881,10 +949,7 @@ export default function Dashboard() {
                           tick={{ fill: "#6b7280", fontSize: 11 }}
                           tickLine={false}
                           axisLine={false}
-                          tickFormatter={(v: string) => {
-                            const d = new Date(v + "T00:00:00Z");
-                            return d.toLocaleDateString("en-US", { month: "short", day: "numeric" });
-                          }}
+                          tickFormatter={(v: string) => safeFormatDate(v, { month: "short", day: "numeric" })}
                           interval="preserveStartEnd"
                           minTickGap={40}
                         />
@@ -892,7 +957,7 @@ export default function Dashboard() {
                           tick={{ fill: "#6b7280", fontSize: 11 }}
                           tickLine={false}
                           axisLine={false}
-                          width={32}
+                          width={36}
                         />
                         <Tooltip
                           contentStyle={{
@@ -903,11 +968,7 @@ export default function Dashboard() {
                             color: "#e2e8f0",
                           }}
                           labelFormatter={(v: string) =>
-                            new Date(v + "T00:00:00Z").toLocaleDateString("en-US", {
-                              weekday: "short",
-                              month: "short",
-                              day: "numeric",
-                            })
+                            safeFormatDate(v, { weekday: "short", month: "short", day: "numeric" })
                           }
                           cursor={{ stroke: "#6366f1", strokeWidth: 1, strokeDasharray: "4 4" }}
                         />
@@ -1268,7 +1329,7 @@ export default function Dashboard() {
                             type="button"
                             onClick={() => setPreviewIsOpen(false)}
                             className="p-1 rounded-full hover:bg-white/20 transition-colors cursor-pointer"
-                            title="Close Preview Window"
+                            title="Collapse widget preview"
                           >
                             <X className="w-4 h-4 text-white opacity-90" />
                           </button>
@@ -1309,12 +1370,14 @@ export default function Dashboard() {
 
                         {/* Branding Footer */}
                         {!designForm.remove_branding && (
-                          <div className="text-[11px] text-center text-gray-400 py-1 bg-white border-t border-gray-100 font-medium">
+                          <div
+                            style={{ backgroundColor: designForm.container_background || "#ffffff" }}
+                            className="text-[11px] text-center text-gray-400 py-1 border-t border-black/10 font-medium"
+                          >
                             <a
                               href="https://fawzbot11.netlify.app/"
                               target="_blank"
                               rel="noopener noreferrer"
-                              className="text-slate-400 hover:underline"
                               style={{ color: "#94a3b8", textDecoration: "none", fontSize: "11px" }}
                             >
                               Powered by B.bot
@@ -1322,33 +1385,39 @@ export default function Dashboard() {
                           </div>
                         )}
 
-                        {/* Input Tray */}
-                        <div className="p-3 bg-white border-t border-gray-200 flex gap-2 items-center">
+                        {/* Input Tray — bg inherits container_background for accurate theming */}
+                        <div
+                          style={{ backgroundColor: designForm.container_background || "#ffffff" }}
+                          className="p-3 border-t border-black/10 flex gap-2 items-center"
+                        >
                           <input
                             type="text"
                             disabled
                             placeholder="Type a message..."
-                            className="flex-1 bg-slate-100 text-xs px-3 py-2 rounded-full outline-none"
+                            style={{ backgroundColor: "color-mix(in srgb, currentColor 8%, transparent)" }}
+                            className="flex-1 text-xs px-3 py-2 rounded-full outline-none bg-black/5 dark:bg-white/10 text-gray-600 dark:text-gray-300 placeholder:text-gray-400"
                           />
                           <button
+                            type="button"
                             style={{ backgroundColor: designForm.primary_color }}
-                            className="w-8 h-8 rounded-full text-white flex items-center justify-center shadow-md"
+                            className="w-8 h-8 rounded-full text-white flex items-center justify-center shadow-md flex-shrink-0"
                           >
                             <SendIcon className="w-3.5 h-3.5" />
                           </button>
                         </div>
                       </div>
                     ) : (
-                      /* Closed State - Floating Launcher Icon */
-                      <div className="h-[480px] w-full flex flex-col items-center justify-center bg-gray-50 dark:bg-gray-900/40 rounded-2xl border border-dashed border-gray-200 dark:border-gray-800 p-6 relative">
+                      /* Closed State — click launcher to toggle open */
+                      <div className="h-[480px] w-full flex flex-col items-center justify-end bg-gray-50 dark:bg-gray-900/40 rounded-2xl border border-dashed border-gray-200 dark:border-gray-800 p-6 relative">
                         <p className="text-xs text-gray-400 mb-6 text-center font-medium">
-                          Chat window is collapsed. Click launcher button below to open preview.
+                          Chat window closed. Click the launcher to open the preview.
                         </p>
+                        {/* Launcher fab — single onClick toggles state correctly */}
                         <button
                           type="button"
                           onClick={() => setPreviewIsOpen(true)}
                           style={{ backgroundColor: designForm.primary_color }}
-                          className="w-14 h-14 rounded-full text-white flex items-center justify-center shadow-xl hover:scale-105 transition-transform cursor-pointer"
+                          className="w-14 h-14 rounded-full text-white flex items-center justify-center shadow-xl hover:scale-105 active:scale-95 transition-transform cursor-pointer"
                           title="Click to open widget preview"
                         >
                           {designForm.launcher_style === "sparkles" ? (
@@ -1362,6 +1431,14 @@ export default function Dashboard() {
                       </div>
                     )}
                   </div>
+                  {/* Toggle bar below preview — always visible, always works on first click */}
+                  <button
+                    type="button"
+                    onClick={() => setPreviewIsOpen((v) => !v)}
+                    className="mt-3 text-xs font-semibold text-indigo-500 hover:text-indigo-400 underline underline-offset-2 cursor-pointer"
+                  >
+                    {previewIsOpen ? "Collapse preview ↑" : "Expand preview ↓"}
+                  </button>
                 </div>
               </div>
             </div>
@@ -1441,6 +1518,12 @@ export default function Dashboard() {
                                 NEEDS HUMAN
                               </div>
                             )}
+                            {session.status === "human_takeover" && (
+                              <div className="inline-flex items-center gap-1 bg-amber-500/10 text-amber-500 border border-amber-500/20 text-[10px] font-bold px-2 py-0.5 rounded-md my-1">
+                                <Headphones className="w-3 h-3" />
+                                AGENT ACTIVE
+                              </div>
+                            )}
 
                             {session.user_email && (
                               <div className="text-[11px] text-indigo-400 flex items-center gap-1 mt-0.5 truncate">
@@ -1463,50 +1546,118 @@ export default function Dashboard() {
                 <div className="hidden md:flex flex-1 flex-col bg-gray-50 dark:bg-[#111] overflow-hidden">
                   {selectedLogSession ? (
                     <>
-                      <div className="p-4 bg-white dark:bg-[#0a0a0a] border-b border-gray-200 dark:border-gray-800 flex items-center justify-between flex-shrink-0">
-                        <div className="flex items-center space-x-3">
-                          <div className="w-9 h-9 rounded-full bg-indigo-500/10 flex items-center justify-center text-indigo-500 font-bold text-xs">
+                      {/* Session Header with Take Control toggle */}
+                      <div className="p-4 bg-white dark:bg-[#0a0a0a] border-b border-gray-200 dark:border-gray-800 flex items-center justify-between flex-shrink-0 gap-3">
+                        <div className="flex items-center space-x-3 min-w-0">
+                          <div className="w-9 h-9 rounded-full bg-indigo-500/10 flex items-center justify-center text-indigo-500 font-bold text-xs flex-shrink-0">
                             {selectedLogSession.visitor.slice(0, 2).toUpperCase()}
                           </div>
-                          <div>
-                            <div className="flex items-center gap-2">
-                              <h3 className="text-sm font-semibold text-gray-900 dark:text-white">
+                          <div className="min-w-0">
+                            <div className="flex items-center gap-2 flex-wrap">
+                              <h3 className="text-sm font-semibold text-gray-900 dark:text-white truncate">
                                 {selectedLogSession.visitor}
                               </h3>
                               {(selectedLogSession.priority || selectedLogSession.status === "needs_human") && (
-                                <span className="bg-rose-500/10 text-rose-500 border border-rose-500/20 text-[10px] font-bold px-2 py-0.5 rounded-full">
+                                <span className="bg-rose-500/10 text-rose-500 border border-rose-500/20 text-[10px] font-bold px-2 py-0.5 rounded-full whitespace-nowrap">
                                   PRIORITY HANDOFF
+                                </span>
+                              )}
+                              {selectedLogSession.status === "human_takeover" && (
+                                <span className="bg-amber-500/10 text-amber-500 border border-amber-500/20 text-[10px] font-bold px-2 py-0.5 rounded-full flex items-center gap-1 whitespace-nowrap">
+                                  <Headphones className="w-3 h-3" />
+                                  AGENT IN CONTROL
                                 </span>
                               )}
                             </div>
                             {selectedLogSession.user_email && (
-                              <p className="text-xs text-indigo-500 font-medium">
+                              <p className="text-xs text-indigo-500 font-medium truncate">
                                 Email: {selectedLogSession.user_email}
                               </p>
                             )}
                           </div>
                         </div>
+
+                        {/* Take Control / Release Control toggle button */}
+                        <button
+                          type="button"
+                          disabled={togglingTakeover}
+                          onClick={() => handleTakeControl(selectedLogSession.id, selectedLogSession.status)}
+                          className={`flex-shrink-0 inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-xs font-semibold transition-all cursor-pointer disabled:opacity-50 ${
+                            selectedLogSession.status === "human_takeover"
+                              ? "bg-amber-500/10 text-amber-500 border border-amber-500/30 hover:bg-amber-500/20"
+                              : "bg-indigo-500/10 text-indigo-500 border border-indigo-500/30 hover:bg-indigo-500/20"
+                          }`}
+                        >
+                          {selectedLogSession.status === "human_takeover" ? (
+                            <>
+                              <UserX className="w-3.5 h-3.5" />
+                              {togglingTakeover ? "Releasing..." : "Release AI"}
+                            </>
+                          ) : (
+                            <>
+                              <UserCheck className="w-3.5 h-3.5" />
+                              {togglingTakeover ? "Taking control..." : "Take Control"}
+                            </>
+                          )}
+                        </button>
                       </div>
 
+                      {/* Message stream */}
                       <div className="flex-1 overflow-y-auto p-6 space-y-4">
                         {selectedLogSession.messages.map((m) => {
                           const isUser = m.sender === "user";
+                          const isAgent = m.sender === "agent";
                           return (
                             <div key={m.id} className={`flex ${isUser ? "justify-end" : "justify-start"}`}>
                               <div className={`max-w-[75%] p-3.5 rounded-2xl text-xs leading-relaxed shadow-sm ${
                                 isUser
                                   ? "bg-indigo-600 text-white rounded-br-xs"
+                                  : isAgent
+                                  ? "bg-amber-500/10 text-amber-900 dark:text-amber-200 rounded-bl-xs border border-amber-400/30"
                                   : "bg-white dark:bg-gray-800 text-gray-900 dark:text-gray-100 rounded-bl-xs border border-gray-100 dark:border-gray-700"
                               }`}>
+                                {isAgent && (
+                                  <span className="block text-[9px] font-bold text-amber-600 dark:text-amber-400 mb-1 uppercase tracking-wider">
+                                    Human Agent
+                                  </span>
+                                )}
                                 <p>{m.message_text}</p>
                                 <span className="text-[9px] opacity-60 mt-1 block text-right">
-                                  {new Date(m.created_at).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })}
+                                  {new Date(m.created_at).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" })}
                                 </span>
                               </div>
                             </div>
                           );
                         })}
                       </div>
+
+                      {/* Agent Reply Input — only visible when takeover is active */}
+                      {selectedLogSession.status === "human_takeover" && (
+                        <form
+                          onSubmit={handleAgentReply}
+                          className="flex-shrink-0 p-4 bg-white dark:bg-[#0a0a0a] border-t border-gray-200 dark:border-gray-800 flex items-center gap-3"
+                        >
+                          <div className="flex-1 relative">
+                            <Headphones className="w-4 h-4 text-amber-500 absolute left-3 top-2.5 pointer-events-none" />
+                            <input
+                              type="text"
+                              value={agentReplyText}
+                              onChange={(e) => setAgentReplyText(e.target.value)}
+                              placeholder="Type your reply as a human agent..."
+                              className="w-full pl-9 pr-3 py-2 rounded-xl border border-amber-400/40 bg-amber-500/5 dark:bg-amber-500/10 text-gray-900 dark:text-white text-xs focus:outline-none focus:ring-2 focus:ring-amber-400/50 placeholder:text-gray-400"
+                              disabled={sendingAgentReply}
+                            />
+                          </div>
+                          <button
+                            type="submit"
+                            disabled={!agentReplyText.trim() || sendingAgentReply}
+                            className="inline-flex items-center gap-1.5 px-4 py-2 rounded-xl text-xs font-semibold text-white bg-amber-500 hover:bg-amber-600 transition-colors disabled:opacity-40 cursor-pointer flex-shrink-0"
+                          >
+                            <Send className="w-3.5 h-3.5" />
+                            {sendingAgentReply ? "Sending..." : "Send"}
+                          </button>
+                        </form>
+                      )}
                     </>
                   ) : (
                     <div className="flex-1 flex items-center justify-center text-gray-400 text-sm">
@@ -1852,6 +2003,21 @@ export default function Dashboard() {
   );
 }
 
+// ── Safe date formatter (prevents "Invalid Date" on YYYY-MM-DD strings) ────
+function safeFormatDate(
+  raw: string,
+  opts: Intl.DateTimeFormatOptions,
+  locale = "en-US"
+): string {
+  if (!raw) return "";
+  // Normalise: if it looks like YYYY-MM-DD append midnight UTC so the browser
+  // doesn't treat it as local midnight which can shift the day by a full day.
+  const normalised = /^\d{4}-\d{2}-\d{2}$/.test(raw) ? raw + "T00:00:00Z" : raw;
+  const d = new Date(normalised);
+  if (isNaN(d.getTime())) return raw; // fallback: show the raw string
+  return d.toLocaleDateString(locale, opts);
+}
+
 // ── SparklineCard: mini area chart embedded in a stat card ──────────────────
 interface SparklineCardProps {
   title: string;
@@ -1866,10 +2032,10 @@ function SparklineCard({ title, gradientId, strokeColor, data, emptyLabel }: Spa
     <div className="bg-[#0d0d14] rounded-2xl border border-gray-800/60 shadow-sm p-4 flex flex-col gap-2">
       <p className="text-xs font-semibold text-gray-400 uppercase tracking-wider">{title}</p>
       {data.length === 0 ? (
-        <div className="h-16 flex items-center justify-center text-gray-600 text-[11px]">{emptyLabel}</div>
+        <div className="h-24 flex items-center justify-center text-gray-600 text-[11px]">{emptyLabel}</div>
       ) : (
-        <ResponsiveContainer width="100%" height={64}>
-          <AreaChart data={data} margin={{ top: 2, right: 2, left: 0, bottom: 0 }}>
+        <ResponsiveContainer width="100%" height={96}>
+          <AreaChart data={data} margin={{ top: 4, right: 4, left: 0, bottom: 0 }}>
             <defs>
               <linearGradient id={gradientId} x1="0" y1="0" x2="0" y2="1">
                 <stop offset="0%" stopColor={strokeColor} stopOpacity={0.4} />
@@ -1885,7 +2051,7 @@ function SparklineCard({ title, gradientId, strokeColor, data, emptyLabel }: Spa
                 color: "#e2e8f0",
               }}
               labelFormatter={(v: string) =>
-                new Date(v + "T00:00:00Z").toLocaleDateString("en-US", { month: "short", day: "numeric" })
+                safeFormatDate(v, { month: "short", day: "numeric" })
               }
               cursor={false}
             />
