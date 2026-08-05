@@ -45,26 +45,38 @@ export async function GET(req: NextRequest, { params }: RouteParams) {
       return NextResponse.json({ sessions: [] });
     }
 
-    // Fetch messages for all these sessions using supabaseAdmin
+    // Fetch messages for all these sessions using supabaseAdmin.
+    // Select both message_text and message columns to handle both schema variants:
+    // - Current schema: message_text (set by recent chat route)
+    // - Legacy rows: message column (set by older dual-write fallback)
     const sessionIds = sessions.map((s) => s.id);
     const { data: messages, error: msgErr } = await supabaseAdmin
       .from('chat_messages')
-      .select('*')
+      .select('id, session_id, sender, message_text, message, created_at')
       .in('session_id', sessionIds)
       .order('created_at', { ascending: true });
 
     if (msgErr) {
-      return NextResponse.json({ error: msgErr.message }, { status: 500 });
+      console.error('[Logs API] Messages fetch error:', msgErr.message);
+      // Non-fatal — return sessions with empty message arrays rather than a 500
     }
 
-    // Group messages by session
+    // Group messages by session, resolving text from message_text first, then message
     const messagesBySession = new Map<string, Array<{ id: string; sender: string; message_text: string; created_at: string }>>();
     (messages || []).forEach((msg) => {
+      // Resolve the display text — prefer message_text, fall back to message column
+      const resolvedText: string =
+        (typeof msg.message_text === 'string' && msg.message_text.trim()
+          ? msg.message_text
+          : typeof msg.message === 'string' && msg.message.trim()
+          ? msg.message
+          : '(empty message)');
+
       const existing = messagesBySession.get(msg.session_id) || [];
       existing.push({
         id: msg.id,
-        sender: msg.sender,
-        message_text: msg.message_text,
+        sender: msg.sender ?? 'bot',
+        message_text: resolvedText,
         created_at: msg.created_at,
       });
       messagesBySession.set(msg.session_id, existing);

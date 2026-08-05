@@ -324,13 +324,17 @@ export default function Dashboard() {
     try {
       const res = await fetch(`/api/bots/${botId}/logs`);
       const data = await res.json();
-      if (responseOk(data) && data.sessions) {
-        setChatSessions(data.sessions);
-        if (data.sessions.length > 0) {
-          setSelectedSessionId(data.sessions[0].id);
-        } else {
-          setSelectedSessionId("");
-        }
+      if (!res.ok || data.error) {
+        console.error("Error fetching logs:", data.error ?? res.statusText);
+        return;
+      }
+      // Use Array.isArray so an empty array [] still passes — don't rely on truthiness
+      const sessions: LogSession[] = Array.isArray(data.sessions) ? data.sessions : [];
+      setChatSessions(sessions);
+      if (sessions.length > 0) {
+        setSelectedSessionId(sessions[0].id);
+      } else {
+        setSelectedSessionId("");
       }
     } catch (err) {
       console.error("Error fetching logs:", err);
@@ -1544,7 +1548,14 @@ export default function Dashboard() {
 
                 {/* Session Message Stream View */}
                 <div className="hidden md:flex flex-1 flex-col bg-gray-50 dark:bg-[#111] overflow-hidden">
-                  {selectedLogSession ? (
+                  {loadingLogs ? (
+                    <div className="flex-1 flex items-center justify-center">
+                      <div className="flex flex-col items-center gap-3">
+                        <div className="w-8 h-8 border-2 border-indigo-500 border-t-transparent rounded-full animate-spin" />
+                        <p className="text-xs text-gray-400">Loading messages...</p>
+                      </div>
+                    </div>
+                  ) : selectedLogSession ? (
                     <>
                       {/* Session Header with Take Control toggle */}
                       <div className="p-4 bg-white dark:bg-[#0a0a0a] border-b border-gray-200 dark:border-gray-800 flex items-center justify-between flex-shrink-0 gap-3">
@@ -1604,31 +1615,46 @@ export default function Dashboard() {
 
                       {/* Message stream */}
                       <div className="flex-1 overflow-y-auto p-6 space-y-4">
-                        {selectedLogSession.messages.map((m) => {
-                          const isUser = m.sender === "user";
-                          const isAgent = m.sender === "agent";
-                          return (
-                            <div key={m.id} className={`flex ${isUser ? "justify-end" : "justify-start"}`}>
-                              <div className={`max-w-[75%] p-3.5 rounded-2xl text-xs leading-relaxed shadow-sm ${
-                                isUser
-                                  ? "bg-indigo-600 text-white rounded-br-xs"
-                                  : isAgent
-                                  ? "bg-amber-500/10 text-amber-900 dark:text-amber-200 rounded-bl-xs border border-amber-400/30"
-                                  : "bg-white dark:bg-gray-800 text-gray-900 dark:text-gray-100 rounded-bl-xs border border-gray-100 dark:border-gray-700"
-                              }`}>
-                                {isAgent && (
-                                  <span className="block text-[9px] font-bold text-amber-600 dark:text-amber-400 mb-1 uppercase tracking-wider">
-                                    Human Agent
+                        {selectedLogSession.messages.length === 0 ? (
+                          <div className="flex flex-col items-center justify-center h-full gap-2 text-gray-400">
+                            <MessageSquare className="w-8 h-8 opacity-30" />
+                            <p className="text-sm">No messages in this session yet.</p>
+                            <p className="text-xs text-gray-500">Messages will appear here once the visitor starts chatting.</p>
+                          </div>
+                        ) : (
+                          selectedLogSession.messages.map((m) => {
+                            const isUser = m.sender === "user";
+                            const isAgent = m.sender === "agent";
+                            // Normalise: treat undefined/null message_text as empty string
+                            const displayText = m.message_text || "";
+                            return (
+                              <div key={m.id} className={`flex ${isUser ? "justify-end" : "justify-start"}`}>
+                                <div className={`max-w-[75%] p-3.5 rounded-2xl text-xs leading-relaxed shadow-sm ${
+                                  isUser
+                                    ? "bg-indigo-600 text-white rounded-br-xs"
+                                    : isAgent
+                                    ? "bg-amber-500/10 text-amber-900 dark:text-amber-200 rounded-bl-xs border border-amber-400/30"
+                                    : "bg-white dark:bg-gray-800 text-gray-900 dark:text-gray-100 rounded-bl-xs border border-gray-100 dark:border-gray-700"
+                                }`}>
+                                  {isAgent && (
+                                    <span className="block text-[9px] font-bold text-amber-600 dark:text-amber-400 mb-1 uppercase tracking-wider">
+                                      Human Agent
+                                    </span>
+                                  )}
+                                  {!isUser && !isAgent && (
+                                    <span className="block text-[9px] font-semibold text-indigo-400 dark:text-indigo-400 mb-1">
+                                      Bot
+                                    </span>
+                                  )}
+                                  <p className="whitespace-pre-wrap break-words">{displayText}</p>
+                                  <span className="text-[9px] opacity-60 mt-1 block text-right">
+                                    {new Date(m.created_at).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" })}
                                   </span>
-                                )}
-                                <p>{m.message_text}</p>
-                                <span className="text-[9px] opacity-60 mt-1 block text-right">
-                                  {new Date(m.created_at).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" })}
-                                </span>
+                                </div>
                               </div>
-                            </div>
-                          );
-                        })}
+                            );
+                          })
+                        )}
                       </div>
 
                       {/* Agent Reply Input — only visible when takeover is active */}
@@ -2028,44 +2054,67 @@ interface SparklineCardProps {
 }
 
 function SparklineCard({ title, gradientId, strokeColor, data, emptyLabel }: SparklineCardProps) {
+  // Derive first and last date labels for the two end ticks
+  const firstDate = data.length > 0 ? safeFormatDate(data[0].date, { month: "short", day: "numeric" }) : "";
+  const lastDate  = data.length > 1 ? safeFormatDate(data[data.length - 1].date, { month: "short", day: "numeric" }) : "";
+
   return (
-    <div className="bg-[#0d0d14] rounded-2xl border border-gray-800/60 shadow-sm p-4 flex flex-col gap-2">
+    <div className="bg-[#0d0d14] rounded-2xl border border-gray-800/60 shadow-sm p-4 flex flex-col gap-1">
       <p className="text-xs font-semibold text-gray-400 uppercase tracking-wider">{title}</p>
       {data.length === 0 ? (
         <div className="h-24 flex items-center justify-center text-gray-600 text-[11px]">{emptyLabel}</div>
       ) : (
-        <ResponsiveContainer width="100%" height={96}>
-          <AreaChart data={data} margin={{ top: 4, right: 4, left: 0, bottom: 0 }}>
-            <defs>
-              <linearGradient id={gradientId} x1="0" y1="0" x2="0" y2="1">
-                <stop offset="0%" stopColor={strokeColor} stopOpacity={0.4} />
-                <stop offset="100%" stopColor={strokeColor} stopOpacity={0} />
-              </linearGradient>
-            </defs>
-            <Tooltip
-              contentStyle={{
-                backgroundColor: "#16161f",
-                border: "1px solid #2d2d3d",
-                borderRadius: "8px",
-                fontSize: "11px",
-                color: "#e2e8f0",
-              }}
-              labelFormatter={(v: string) =>
-                safeFormatDate(v, { month: "short", day: "numeric" })
-              }
-              cursor={false}
-            />
-            <Area
-              type="monotone"
-              dataKey="count"
-              stroke={strokeColor}
-              strokeWidth={1.5}
-              fill={`url(#${gradientId})`}
-              dot={false}
-              activeDot={{ r: 3, fill: strokeColor, strokeWidth: 0 }}
-            />
-          </AreaChart>
-        </ResponsiveContainer>
+        <>
+          <ResponsiveContainer width="100%" height={88}>
+            <AreaChart data={data} margin={{ top: 4, right: 2, left: 0, bottom: 0 }}>
+              <defs>
+                <linearGradient id={gradientId} x1="0" y1="0" x2="0" y2="1">
+                  <stop offset="0%" stopColor={strokeColor} stopOpacity={0.4} />
+                  <stop offset="100%" stopColor={strokeColor} stopOpacity={0} />
+                </linearGradient>
+              </defs>
+              {/* XAxis is hidden visually but must be present with dataKey="date"
+                  so Recharts feeds the real date value to the Tooltip labelFormatter
+                  instead of falling back to the numeric row index (which renders as
+                  epoch-zero "Jan 1, 1970"). */}
+              <XAxis
+                dataKey="date"
+                hide={true}
+                tickFormatter={(v: string) => safeFormatDate(v, { month: "short", day: "numeric" })}
+              />
+              <Tooltip
+                contentStyle={{
+                  backgroundColor: "#16161f",
+                  border: "1px solid #2d2d3d",
+                  borderRadius: "8px",
+                  fontSize: "11px",
+                  color: "#e2e8f0",
+                }}
+                labelFormatter={(v: string) =>
+                  safeFormatDate(v, { month: "short", day: "numeric" })
+                }
+                formatter={(value: number) => [value, "Count"]}
+                cursor={{ stroke: strokeColor, strokeWidth: 1, strokeDasharray: "3 3" }}
+              />
+              <Area
+                type="monotone"
+                dataKey="count"
+                stroke={strokeColor}
+                strokeWidth={1.5}
+                fill={`url(#${gradientId})`}
+                dot={false}
+                activeDot={{ r: 3, fill: strokeColor, strokeWidth: 0 }}
+              />
+            </AreaChart>
+          </ResponsiveContainer>
+          {/* Date range labels below the chart */}
+          {(firstDate || lastDate) && (
+            <div className="flex justify-between px-0.5">
+              <span className="text-[10px] text-gray-600">{firstDate}</span>
+              <span className="text-[10px] text-gray-600">{lastDate}</span>
+            </div>
+          )}
+        </>
       )}
     </div>
   );
