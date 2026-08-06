@@ -57,7 +57,7 @@ export default function EmbedPageClient({ botId }: { botId: string }) {
   }
 
   const [config, setConfig] = useState<BotConfig>({
-    name: 'B.bot Assistant',
+    name: '',                  // empty until fetch completes — prevents name flash
     primary_color: '#6366f1',
     bubble_color: '#f3f4f6',
     container_background: '#ffffff',
@@ -65,6 +65,7 @@ export default function EmbedPageClient({ botId }: { botId: string }) {
     launcher_style: 'chat-bubble',
     remove_branding: false,
   });
+  const [configReady, setConfigReady] = useState(false);
 
   const [sessionId] = useState<string>(() => {
     if (typeof window === 'undefined') return generateId();
@@ -86,12 +87,16 @@ export default function EmbedPageClient({ botId }: { botId: string }) {
   const [inputText, setInputText] = useState('');
   const [isSending, setIsSending] = useState(false);
   const [isTyping, setIsTyping] = useState(false);
-  const [isOpen, setIsOpen] = useState(() => {
+  // isOpen: always start CLOSED so the iframe starts collapsed.
+  // Only open if the host page explicitly passes ?open=true.
+  // This prevents the blank-box flicker caused by rendering an open panel
+  // during the first paint before styles and config have settled.
+  const [isOpen, setIsOpen] = useState<boolean>(() => {
     if (typeof window !== 'undefined') {
       const urlParams = new URLSearchParams(window.location.search);
-      return urlParams.get('open') !== 'false';
+      return urlParams.get('open') === 'true';
     }
-    return true;
+    return false;
   });
 
   const messagesEndRef = useRef<HTMLDivElement>(null);
@@ -100,7 +105,10 @@ export default function EmbedPageClient({ botId }: { botId: string }) {
 
   // Fetch bot design configuration on load
   useEffect(() => {
-    if (!activeBotId || activeBotId === 'fallback') return;
+    if (!activeBotId || activeBotId === 'fallback') {
+      setConfigReady(true); // no fetch needed — use defaults
+      return;
+    }
     fetch(`/api/bots/${activeBotId}/config?t=${Date.now()}`)
       .then((res) => res.json())
       .then((data) => {
@@ -108,10 +116,21 @@ export default function EmbedPageClient({ botId }: { botId: string }) {
           setConfig((prev) => ({
             ...prev,
             ...data,
+            // Guarantee a non-empty display name
+            name: (data.name && data.name.trim()) ? data.name.trim() : 'Assistant',
           }));
+        } else {
+          // Config fetch returned an error — ensure name is set
+          setConfig((prev) => ({ ...prev, name: prev.name || 'Assistant' }));
         }
       })
-      .catch((err) => console.warn('Failed to load bot config:', err));
+      .catch((err) => {
+        console.warn('Failed to load bot config:', err);
+        setConfig((prev) => ({ ...prev, name: prev.name || 'Assistant' }));
+      })
+      .finally(() => {
+        setConfigReady(true);
+      });
   }, [activeBotId]);
 
   // Auto-scroll to bottom when messages change
@@ -126,22 +145,22 @@ export default function EmbedPageClient({ botId }: { botId: string }) {
     }
   }, [isOpen]);
 
-  // ── Toggle: notify parent host via postMessage securely ───────────────────
+  // ── Toggle: single-click open/close with parent postMessage ─────────────
   const handleToggle = useCallback(() => {
-    const next = !isOpen;
-    setIsOpen(next);
-
-    if (typeof window !== 'undefined') {
-      try {
-        if (window.parent && window.parent !== window) {
-          window.parent.postMessage({ type: 'toggle-widget', isOpen: next }, '*');
-          window.parent.postMessage({ type: 'BBOT_TOGGLE', isOpen: next }, '*');
+    setIsOpen((prev) => {
+      const next = !prev;
+      if (typeof window !== 'undefined') {
+        try {
+          if (window.parent && window.parent !== window) {
+            window.parent.postMessage({ type: 'BBOT_TOGGLE', isOpen: next }, '*');
+          }
+        } catch (e) {
+          console.warn('postMessage to host frame failed:', e);
         }
-      } catch (e) {
-        console.warn('Unable to notify host frame wrapper about state change via postMessage:', e);
       }
-    }
-  }, [isOpen]);
+      return next;
+    });
+  }, []);
 
   // ── Send message ───────────────────────────────────────────
   // All persistence (session upsert + user msg + bot reply) happens server-side
@@ -460,22 +479,10 @@ export default function EmbedPageClient({ botId }: { botId: string }) {
 
       {!isOpen && (
         <button id="bb-toggle" aria-label="Open chat" onClick={handleToggle}>
-          {config.launcher_style === 'sparkles' ? (
-            <svg viewBox="0 0 24 24" fill="none" stroke="white" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round">
-              <path d="m12 3-1.912 5.813a2 2 0 0 1-1.275 1.275L3 12l5.813 1.912a2 2 0 0 1 1.275 1.275L12 21l1.912-5.813a2 2 0 0 1 1.275-1.275L21 12l-5.813-1.912a2 2 0 0 1-1.275-1.275L12 3Z" />
-            </svg>
-          ) : config.launcher_style === 'bot-head' ? (
-            <svg viewBox="0 0 24 24" fill="none" stroke="white" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round">
-              <rect width="18" height="12" x="3" y="6" rx="2" />
-              <circle cx="9" cy="12" r="1" />
-              <circle cx="15" cy="12" r="1" />
-              <path d="M12 2v4" />
-            </svg>
-          ) : (
-            <svg viewBox="0 0 24 24" aria-hidden="true">
-              <path d="M20 2H4c-1.1 0-1.99.9-1.99 2L2 22l4-4h14c1.1 0 2-.9 2-2V4c0-1.1-.9-2-2-2zM6 9h12v2H6V9zm8 5H6v-2h8v2zm4-6H6V6h12v2z" />
-            </svg>
-          )}
+          {/* Always use the chat bubble icon — launcher style picker was removed */}
+          <svg viewBox="0 0 24 24" aria-hidden="true">
+            <path d="M20 2H4c-1.1 0-1.99.9-1.99 2L2 22l4-4h14c1.1 0 2-.9 2-2V4c0-1.1-.9-2-2-2zM6 9h12v2H6V9zm8 5H6v-2h8v2zm4-6H6V6h12v2z" />
+          </svg>
         </button>
       )}
 
@@ -486,7 +493,10 @@ export default function EmbedPageClient({ botId }: { botId: string }) {
           ) : (
             <div className="bb-header-dot" aria-hidden="true" />
           )}
-          <div className="bb-header-title">{config.name || 'B.bot'}</div>
+          {/* Show name only once config has loaded to prevent 'B.bot Assistant' flash */}
+          <div className="bb-header-title">
+            {configReady ? (config.name || 'Assistant') : ''}
+          </div>
           <button id="bb-close-btn" aria-label="Close chat" onClick={handleToggle}>
             <svg viewBox="0 0 24 24" aria-hidden="true">
               <path d="M19 6.41L17.59 5 12 10.59 6.41 5 5 6.41 10.59 12 5 17.59 6.41 19 12 13.41 17.59 19 19 17.59 13.41 12z" />

@@ -6,7 +6,6 @@ export const dynamic = 'force-dynamic';
 
 // ── Groq API Config ──────────────────────────────────────────
 const GROQ_API_URL = 'https://api.groq.com/openai/v1/chat/completions';
-const DEFAULT_GROQ_MODEL = 'llama-3.3-70b-versatile';
 
 // ── CORS Headers ─────────────────────────────────────────────
 const corsHeaders = {
@@ -326,21 +325,40 @@ export async function POST(request: NextRequest) {
 
     // Resolve runtime parameters — defensive coercions so bad DB values never crash
     const activeApiKey = botData.groq_api_key?.trim() || process.env.GROQ_API_KEY;
-    const activeModel   = botData.model_name?.trim() || botData.ai_model?.trim() || DEFAULT_GROQ_MODEL;
+
+    // ── API key guard ────────────────────────────────────────────────────────
+    if (!activeApiKey) {
+      console.error('[CHAT_ROUTE_ERROR] MISSING GROQ API KEY — set GROQ_API_KEY in environment variables.');
+      return NextResponse.json({ error: 'API key not configured. Set GROQ_API_KEY in environment.' }, { status: 400, headers: corsHeaders });
+    }
+
+    // ── Model validation — only allow known active Groq models ───────────────
+    const VALID_GROQ_MODELS = [
+      'llama3-8b-8192',
+      'llama3-70b-8192',
+      'llama-3.1-8b-instant',
+      'llama-3.1-70b-versatile',
+      'llama-3.3-70b-versatile',
+      'llama-3.3-70b-specdec',
+      'gemma2-9b-it',
+      'mixtral-8x7b-32768',
+    ];
+    const SAFE_FALLBACK_MODEL = 'llama3-8b-8192';
+    const rawModel = botData.model_name?.trim() || botData.ai_model?.trim() || '';
+    const activeModel = VALID_GROQ_MODELS.includes(rawModel) ? rawModel : SAFE_FALLBACK_MODEL;
+    if (!VALID_GROQ_MODELS.includes(rawModel)) {
+      console.warn(`[Chat API] Bot ${bot_id} model "${rawModel}" is not in the valid list — falling back to ${SAFE_FALLBACK_MODEL}`);
+    }
+
     // parseFloat handles string-typed temperature values stored in DB (e.g. "0.7")
     const rawTemp = botData.temperature;
     const activeTemp = (typeof rawTemp === 'number' && !isNaN(rawTemp))
       ? rawTemp
       : (typeof rawTemp === 'string' ? parseFloat(rawTemp) || 0.2 : 0.2);
-    const customFallback    = botData.fallback_response?.trim()  || "I'm sorry, I don't have that information.";
-    const systemPromptBase  = botData.system_prompt?.trim()      || '';
+    const customFallback   = botData.fallback_response?.trim() || "I'm sorry, I don't have that information.";
+    const systemPromptBase = botData.system_prompt?.trim()     || '';
 
     console.log(`[Chat API] Bot ${bot_id} | model=${activeModel} | temp=${activeTemp} | prompt_len=${systemPromptBase.length}`);
-
-    if (!activeApiKey) {
-      console.error('[CHAT API ERROR] No GROQ_API_KEY configured.');
-      return NextResponse.json({ error: 'API key not configured. Set GROQ_API_KEY in environment.' }, { status: 400, headers: corsHeaders });
-    }
 
     // 11. Handoff trigger detection
     const handoffTriggers = [
@@ -442,25 +460,34 @@ export async function POST(request: NextRequest) {
 
       // 14. Groq inference
       try {
+        // ── Lead-capture instruction always appended to every system prompt ───
+        const LEAD_CAPTURE_INSTRUCTION =
+          'If the user asks to speak to a human, requests customer support, or if you cannot ' +
+          'answer their question using the provided context, DO NOT say you are transferring ' +
+          'them. Instead, politely apologise and ask them to provide their Name and Email ' +
+          'address so a human team member can reach out to them shortly.';
+
         // Safe system prompt — guarantee non-empty string, never undefined/null
         const safeSystemPrompt = (
           (systemPromptBase || 'You are a helpful customer support assistant.') +
+          '\n\n' + LEAD_CAPTURE_INSTRUCTION +
           '\n\n--- Knowledge Base Context ---\n' +
           (combinedContext || '')
         ).trim();
 
-        // Build messages array, filtering any entry whose content is not a
-        // non-empty string — Groq rejects empty/null content fields with a 400.
+        // Build messages array — every content field must be a non-empty string.
+        // Groq returns a 400 if any message has null / empty content.
         const groqMessages = [
-          { role: 'system' as const,    content: safeSystemPrompt },
-          // historyMsgObjects is already filtered, but guard again for safety
+          { role: 'system' as const, content: safeSystemPrompt },
           ...(Array.isArray(historyMsgObjects) ? historyMsgObjects : []),
-          { role: 'user' as const,      content: trimmedMessage },
+          { role: 'user' as const,   content: trimmedMessage },
         ].filter(
           (m): m is { role: 'system' | 'user' | 'assistant'; content: string } =>
             typeof m.content === 'string' && m.content.trim().length > 0
         );
 
+        // ── Debug payload log (visible in server logs for troubleshooting) ───
+        console.log('GROQ PAYLOAD:', JSON.stringify({ model: activeModel, messages: groqMessages }, null, 2));
         console.log(`[Chat API] Calling Groq | model=${activeModel} | messages=${groqMessages.length}`);
 
         const groqResponse = await fetch(GROQ_API_URL, {
