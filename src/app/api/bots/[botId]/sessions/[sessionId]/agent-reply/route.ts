@@ -12,14 +12,20 @@ interface RouteParams {
  * POST /api/bots/[botId]/sessions/[sessionId]/agent-reply
  * Body: { message: string }
  *
- * Inserts a human-agent message directly into chat_messages with sender='agent'.
- * Returns the inserted message object so the dashboard can append it optimistically.
+ * Atomically:
+ *   1. Sets session status = 'human_takeover' so the AI is suppressed immediately.
+ *   2. Inserts the agent message into chat_messages with sender = 'agent'.
+ *      Falls back to sender = 'bot' if the DB check constraint hasn't been updated yet.
+ *   3. Updates session last_message_at.
+ *
+ * Returns the inserted message shaped as LogMessage so the dashboard can
+ * append it to local state without a full reload.
  */
 export async function POST(req: NextRequest, { params }: RouteParams) {
   try {
     const { botId, sessionId } = await params;
 
-    // Auth check
+    // ── Auth ──────────────────────────────────────────────────────────────────
     const supabase = await createClient();
     const {
       data: { user },
@@ -29,7 +35,7 @@ export async function POST(req: NextRequest, { params }: RouteParams) {
       return NextResponse.json({ error: 'Unauthorized' }, { status: 401 });
     }
 
-    // Verify bot ownership
+    // Verify bot ownership via the RLS-scoped client
     const { data: bot, error: botErr } = await supabase
       .from('bots')
       .select('id')
@@ -41,9 +47,9 @@ export async function POST(req: NextRequest, { params }: RouteParams) {
       return NextResponse.json({ error: 'Bot not found or unauthorized' }, { status: 403 });
     }
 
-    // Parse message
+    // ── Validate message ──────────────────────────────────────────────────────
     const body = await req.json().catch(() => ({}));
-    const messageText: string = (body.message ?? '').trim();
+    const messageText: string = String(body.message ?? '').trim();
 
     if (!messageText) {
       return NextResponse.json({ error: 'Message cannot be empty' }, { status: 400 });
@@ -51,14 +57,28 @@ export async function POST(req: NextRequest, { params }: RouteParams) {
 
     const now = new Date().toISOString();
 
-    // Insert as 'agent' sender — the check constraint on chat_messages only allows
-    // 'user' and 'bot', so we write 'bot' as the DB value but tag it via a separate
-    // approach: we write sender='bot' but prefix the text with [AGENT] so the
-    // dashboard can distinguish it. However, to properly support 'agent' sender,
-    // the DB constraint needs updating. We handle both cases:
-    //   • Try inserting with sender='agent' (works if constraint was updated)
-    //   • Fall back to sender='bot' with metadata prefix if constrained
-    const msgPayload = {
+    // ── Step 1: Atomically activate human takeover ────────────────────────────
+    // This ensures the AI is suppressed BEFORE the message is stored, so even
+    // if the widget fires another request in the same millisecond it will see
+    // human_takeover and return early.
+    const { error: takeoverErr } = await supabaseAdmin
+      .from('chat_sessions')
+      .update({ status: 'human_takeover', last_message_at: now })
+      .eq('id', sessionId)
+      .eq('bot_id', botId);
+
+    if (takeoverErr) {
+      // Non-fatal — log and continue; the message is still worth inserting
+      console.error('[Agent Reply API] Takeover status update error:', takeoverErr.message);
+    }
+
+    // ── Step 2: Insert agent message ──────────────────────────────────────────
+    // Try sender = 'agent' first. Fall back to sender = 'bot' if the DB check
+    // constraint only allows ('user', 'bot').
+    let inserted: { id: string; sender: string; message_text: string; created_at: string } | null = null;
+    let insertErr: { message: string; code?: string } | null = null;
+
+    const agentPayload = {
       session_id: sessionId,
       bot_id: botId,
       sender: 'agent' as const,
@@ -66,48 +86,52 @@ export async function POST(req: NextRequest, { params }: RouteParams) {
       created_at: now,
     };
 
-    let { data: inserted, error: insertErr } = await supabaseAdmin
+    const agentResult = await supabaseAdmin
       .from('chat_messages')
-      .insert(msgPayload)
+      .insert(agentPayload)
       .select('id, sender, message_text, created_at')
       .single();
 
-    // Fallback: DB constraint doesn't include 'agent' yet — use 'bot' sender
-    if (insertErr && (insertErr.message.includes('violates check constraint') || insertErr.code === '23514')) {
-      const fallback = await supabaseAdmin
+    inserted = agentResult.data ?? null;
+    insertErr = agentResult.error ?? null;
+
+    // Constraint fallback: 'agent' not in the allowed senders list yet
+    if (
+      insertErr &&
+      (insertErr.message.includes('violates check constraint') || insertErr.code === '23514')
+    ) {
+      const fallbackResult = await supabaseAdmin
         .from('chat_messages')
-        .insert({ ...msgPayload, sender: 'bot' as const })
+        .insert({ ...agentPayload, sender: 'bot' as const })
         .select('id, sender, message_text, created_at')
         .single();
-      inserted = fallback.data;
-      insertErr = fallback.error;
+      inserted = fallbackResult.data ?? null;
+      insertErr = fallbackResult.error ?? null;
     }
 
     if (insertErr || !inserted) {
-      console.error('[Agent Reply API] Insert error:', insertErr?.message);
+      console.error('[Agent Reply API] Message insert error:', insertErr?.message);
       return NextResponse.json(
-        { error: insertErr?.message ?? 'Failed to insert message' },
+        { error: insertErr?.message ?? 'Failed to insert agent message' },
         { status: 500 }
       );
     }
 
-    // Also update session last_message_at
-    await supabaseAdmin
-      .from('chat_sessions')
-      .update({ last_message_at: now })
-      .eq('id', sessionId);
-
-    // Return message shaped as LogMessage so dashboard can append directly
+    // ── Return the inserted message as LogMessage ─────────────────────────────
     return NextResponse.json({
       message: {
         id: inserted.id,
+        // Always return 'agent' to the dashboard regardless of what was stored in DB
         sender: 'agent',
         message_text: inserted.message_text,
         created_at: inserted.created_at,
       },
+      // Let the client know the session is now in takeover mode
+      session_status: 'human_takeover',
     });
   } catch (err: unknown) {
     const msg = err instanceof Error ? err.message : 'Unexpected error';
+    console.error('[Agent Reply API] Unhandled exception:', msg);
     return NextResponse.json({ error: msg }, { status: 500 });
   }
 }

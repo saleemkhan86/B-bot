@@ -565,25 +565,62 @@ export default function Dashboard() {
     }
   };
 
-  // Send a manual agent reply into the session
+  // Send a manual agent reply into the session.
+  // If the session is not yet in human_takeover mode, activates it first so the
+  // AI is suppressed before the message is stored.
   const handleAgentReply = async (e: React.FormEvent) => {
     e.preventDefault();
     if (!selectedSessionId || !agentReplyText.trim() || !currentBotId) return;
     setSendingAgentReply(true);
     const trimmed = agentReplyText.trim();
+
     try {
-      const res = await fetch(`/api/bots/${currentBotId}/sessions/${selectedSessionId}/agent-reply`, {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ message: trimmed }),
-      });
+      // Step 1 — Ensure takeover is active so the AI cannot reply concurrently.
+      const session = chatSessions.find((s) => s.id === selectedSessionId);
+      if (session && session.status !== "human_takeover") {
+        try {
+          const takeoverRes = await fetch(
+            `/api/bots/${currentBotId}/sessions/${selectedSessionId}/takeover`,
+            {
+              method: "PATCH",
+              headers: { "Content-Type": "application/json" },
+              body: JSON.stringify({ status: "human_takeover" }),
+            }
+          );
+          if (takeoverRes.ok) {
+            setChatSessions((prev) =>
+              prev.map((s) =>
+                s.id === selectedSessionId ? { ...s, status: "human_takeover" } : s
+              )
+            );
+          }
+        } catch (takeoverErr) {
+          console.error("Auto-takeover before agent reply failed:", takeoverErr);
+          // Non-fatal — continue with the reply anyway
+        }
+      }
+
+      // Step 2 — Post the agent message (API also sets status = human_takeover).
+      const res = await fetch(
+        `/api/bots/${currentBotId}/sessions/${selectedSessionId}/agent-reply`,
+        {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ message: trimmed }),
+        }
+      );
       const data = await res.json();
       if (res.ok && !data.error && data.message) {
-        // Optimistically append to local session messages
+        // Append the new message and ensure status is reflected in local state
         setChatSessions((prev) =>
           prev.map((s) =>
             s.id === selectedSessionId
-              ? { ...s, messages: [...s.messages, data.message], last_message_at: data.message.created_at }
+              ? {
+                  ...s,
+                  status: "human_takeover",
+                  messages: [...s.messages, data.message],
+                  last_message_at: data.message.created_at,
+                }
               : s
           )
         );
@@ -1239,22 +1276,6 @@ export default function Dashboard() {
                     />
                   </div>
 
-                  {/* Launcher Icon Style */}
-                  <div>
-                    <label className="block text-sm font-semibold text-gray-700 dark:text-gray-300 mb-2">
-                      Launcher Icon Style
-                    </label>
-                    <select
-                      value={designForm.launcher_style}
-                      onChange={(e) => setDesignForm({ ...designForm, launcher_style: e.target.value })}
-                      className="w-full px-4 py-2.5 rounded-xl border border-gray-200 dark:border-gray-700 bg-gray-50 dark:bg-gray-900 text-gray-900 dark:text-white text-sm focus:ring-2 focus:ring-indigo-500 focus:outline-none"
-                    >
-                      <option value="chat-bubble">Chat Bubble Icon</option>
-                      <option value="sparkles">Sparkles / Magic AI Icon</option>
-                      <option value="bot-head">Bot Head Icon</option>
-                    </select>
-                  </div>
-
                   {/* Pro Plan Remove Branding Toggle */}
                   <div className="pt-2 border-t border-gray-100 dark:border-gray-800">
                     <div className="flex items-center justify-between">
@@ -1424,13 +1445,7 @@ export default function Dashboard() {
                           className="w-14 h-14 rounded-full text-white flex items-center justify-center shadow-xl hover:scale-105 active:scale-95 transition-transform cursor-pointer"
                           title="Click to open widget preview"
                         >
-                          {designForm.launcher_style === "sparkles" ? (
-                            <Sparkles className="w-6 h-6 text-white" />
-                          ) : designForm.launcher_style === "bot-head" ? (
-                            <Bot className="w-6 h-6 text-white" />
-                          ) : (
-                            <MessageSquare className="w-6 h-6 text-white" />
-                          )}
+                          <MessageSquare className="w-6 h-6 text-white" />
                         </button>
                       </div>
                     )}
@@ -1657,33 +1672,40 @@ export default function Dashboard() {
                         )}
                       </div>
 
-                      {/* Agent Reply Input — only visible when takeover is active */}
-                      {selectedLogSession.status === "human_takeover" && (
-                        <form
-                          onSubmit={handleAgentReply}
-                          className="flex-shrink-0 p-4 bg-white dark:bg-[#0a0a0a] border-t border-gray-200 dark:border-gray-800 flex items-center gap-3"
+                      {/* Agent Reply Input — always visible when a session is selected.
+                          Sending a message automatically activates human_takeover if not already set. */}
+                      <form
+                        onSubmit={handleAgentReply}
+                        className="flex-shrink-0 p-4 bg-white dark:bg-[#0a0a0a] border-t border-gray-200 dark:border-gray-800 flex items-center gap-3"
+                      >
+                        <div className="flex-1 relative">
+                          <Headphones className="w-4 h-4 text-amber-500 absolute left-3 top-2.5 pointer-events-none" />
+                          <input
+                            type="text"
+                            value={agentReplyText}
+                            onChange={(e) => setAgentReplyText(e.target.value)}
+                            placeholder={
+                              selectedLogSession.status === "human_takeover"
+                                ? "Reply as human agent (AI is paused)…"
+                                : "Type a reply to take control & pause AI…"
+                            }
+                            className="w-full pl-9 pr-3 py-2 rounded-xl border border-amber-400/40 bg-amber-500/5 dark:bg-amber-500/10 text-gray-900 dark:text-white text-xs focus:outline-none focus:ring-2 focus:ring-amber-400/50 placeholder:text-gray-400"
+                            disabled={sendingAgentReply}
+                          />
+                        </div>
+                        <button
+                          type="submit"
+                          disabled={!agentReplyText.trim() || sendingAgentReply}
+                          className="inline-flex items-center gap-1.5 px-4 py-2 rounded-xl text-xs font-semibold text-white bg-amber-500 hover:bg-amber-600 transition-colors disabled:opacity-40 cursor-pointer flex-shrink-0"
                         >
-                          <div className="flex-1 relative">
-                            <Headphones className="w-4 h-4 text-amber-500 absolute left-3 top-2.5 pointer-events-none" />
-                            <input
-                              type="text"
-                              value={agentReplyText}
-                              onChange={(e) => setAgentReplyText(e.target.value)}
-                              placeholder="Type your reply as a human agent..."
-                              className="w-full pl-9 pr-3 py-2 rounded-xl border border-amber-400/40 bg-amber-500/5 dark:bg-amber-500/10 text-gray-900 dark:text-white text-xs focus:outline-none focus:ring-2 focus:ring-amber-400/50 placeholder:text-gray-400"
-                              disabled={sendingAgentReply}
-                            />
-                          </div>
-                          <button
-                            type="submit"
-                            disabled={!agentReplyText.trim() || sendingAgentReply}
-                            className="inline-flex items-center gap-1.5 px-4 py-2 rounded-xl text-xs font-semibold text-white bg-amber-500 hover:bg-amber-600 transition-colors disabled:opacity-40 cursor-pointer flex-shrink-0"
-                          >
-                            <Send className="w-3.5 h-3.5" />
-                            {sendingAgentReply ? "Sending..." : "Send"}
-                          </button>
-                        </form>
-                      )}
+                          <Send className="w-3.5 h-3.5" />
+                          {sendingAgentReply
+                            ? "Sending…"
+                            : selectedLogSession.status === "human_takeover"
+                            ? "Send"
+                            : "Take Control & Send"}
+                        </button>
+                      </form>
                     </>
                   ) : (
                     <div className="flex-1 flex items-center justify-center text-gray-400 text-sm">

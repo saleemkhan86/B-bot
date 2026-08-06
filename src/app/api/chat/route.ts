@@ -324,12 +324,16 @@ export async function POST(request: NextRequest) {
       }
     }
 
-    // Resolve runtime parameters
+    // Resolve runtime parameters — defensive coercions so bad DB values never crash
     const activeApiKey = botData.groq_api_key?.trim() || process.env.GROQ_API_KEY;
     const activeModel   = botData.model_name?.trim() || botData.ai_model?.trim() || DEFAULT_GROQ_MODEL;
-    const activeTemp    = typeof botData.temperature === 'number' ? botData.temperature : 0.7;
-    const customFallback = (botData.fallback_response?.trim()) || "I'm sorry, I don't have that information.";
-    const systemPromptBase = (botData.system_prompt?.trim()) || 'You are a helpful customer support assistant.';
+    // parseFloat handles string-typed temperature values stored in DB (e.g. "0.7")
+    const rawTemp = botData.temperature;
+    const activeTemp = (typeof rawTemp === 'number' && !isNaN(rawTemp))
+      ? rawTemp
+      : (typeof rawTemp === 'string' ? parseFloat(rawTemp) || 0.2 : 0.2);
+    const customFallback    = botData.fallback_response?.trim()  || "I'm sorry, I don't have that information.";
+    const systemPromptBase  = botData.system_prompt?.trim()      || '';
 
     console.log(`[Chat API] Bot ${bot_id} | model=${activeModel} | temp=${activeTemp} | prompt_len=${systemPromptBase.length}`);
 
@@ -397,8 +401,6 @@ export async function POST(request: NextRequest) {
 
       console.log(`[RAG DEBUG] Bot ${bot_id} | Combined context injected into prompt: ${combinedContext.length} chars`);
 
-      const systemPrompt = `${systemPromptBase}\n\n--- Knowledge Base Context ---\n${combinedContext}`;
-
       // 13. Load conversation history
       let historyMsgObjects: { role: string; content: string }[] = [];
       try {
@@ -440,12 +442,24 @@ export async function POST(request: NextRequest) {
 
       // 14. Groq inference
       try {
-        // Build final messages array and guard every content field
+        // Safe system prompt — guarantee non-empty string, never undefined/null
+        const safeSystemPrompt = (
+          (systemPromptBase || 'You are a helpful customer support assistant.') +
+          '\n\n--- Knowledge Base Context ---\n' +
+          (combinedContext || '')
+        ).trim();
+
+        // Build messages array, filtering any entry whose content is not a
+        // non-empty string — Groq rejects empty/null content fields with a 400.
         const groqMessages = [
-          { role: 'system', content: systemPrompt },
-          ...historyMsgObjects,
-          { role: 'user', content: trimmedMessage },
-        ].filter((m) => typeof m.content === 'string' && m.content.trim().length > 0);
+          { role: 'system' as const,    content: safeSystemPrompt },
+          // historyMsgObjects is already filtered, but guard again for safety
+          ...(Array.isArray(historyMsgObjects) ? historyMsgObjects : []),
+          { role: 'user' as const,      content: trimmedMessage },
+        ].filter(
+          (m): m is { role: 'system' | 'user' | 'assistant'; content: string } =>
+            typeof m.content === 'string' && m.content.trim().length > 0
+        );
 
         console.log(`[Chat API] Calling Groq | model=${activeModel} | messages=${groqMessages.length}`);
 
@@ -521,8 +535,8 @@ export async function POST(request: NextRequest) {
     return NextResponse.json({ response: botResponseText }, { headers: corsHeaders });
 
   } catch (err: unknown) {
-    // Top-level catch — logs the EXACT error so it's visible in server logs
-    console.error('[CHAT API ERROR]:', err);
+    // Top-level catch — logs the EXACT error with a searchable tag
+    console.error('[CHAT_ROUTE_ERROR]:', err);
     const message = err instanceof Error ? err.message : String(err);
     return NextResponse.json(
       { error: 'Error processing your request', details: message },
