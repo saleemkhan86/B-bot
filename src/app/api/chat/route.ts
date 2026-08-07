@@ -7,24 +7,6 @@ export const dynamic = 'force-dynamic';
 // ── Constants ────────────────────────────────────────────────
 const GROQ_API_URL = 'https://api.groq.com/openai/v1/chat/completions';
 
-// Preferred production model — actively maintained and fast.
-// This is the strict fallback used whenever bot.model_name is
-// null, undefined, empty, or an unrecognised / deprecated identifier.
-const SAFE_MODEL = 'llama-3.1-8b-instant';
-
-// Active Groq models as of mid-2025. Anything outside this set
-// falls back to SAFE_MODEL so we never send a bad model string.
-const VALID_GROQ_MODELS = new Set([
-  'llama-3.1-8b-instant',       // ← preferred default
-  'llama-3.1-70b-versatile',
-  'llama-3.3-70b-versatile',
-  'llama-3.3-70b-specdec',
-  'llama3-8b-8192',
-  'llama3-70b-8192',
-  'gemma2-9b-it',
-  'mixtral-8x7b-32768',
-]);
-
 // Lead-capture instruction injected into every system prompt.
 // Replaces the old keyword-branch handoff logic — the AI itself
 // handles the graceful redirect to name + email collection.
@@ -306,12 +288,16 @@ export async function POST(req: NextRequest) {
       );
     }
 
-    // ── 10. Resolve model — strict allowlist with safe fallback ─
-    const rawModel   = String(botData.model_name ?? botData.ai_model ?? '').trim();
-    const activeModel = VALID_GROQ_MODELS.has(rawModel) ? rawModel : SAFE_MODEL;
-    if (rawModel && !VALID_GROQ_MODELS.has(rawModel)) {
-      console.warn(`[chat/route] bot ${bot_id} model "${rawModel}" not in allowlist — using ${SAFE_MODEL}`);
-    }
+    // ── 10. Resolve model ─────────────────────────────────────────────────
+    // Use the bot's configured model only if it is set AND does not contain
+    // the legacy '8192' context-window suffix (which indicates an older,
+    // deprecated model identifier). Otherwise fall back to the current
+    // production model unconditionally.
+    const modelName = (botData.model_name && !botData.model_name.includes('8192'))
+      ? botData.model_name.trim()
+      : 'llama-3.1-8b-instant';
+    const activeModel = modelName;
+    console.log(`[chat/route] model resolved: "${botData.model_name}" → "${activeModel}"`);
 
     // ── 11. Resolve temperature ────────────────────────────────
     const rawTemp    = botData.temperature;
