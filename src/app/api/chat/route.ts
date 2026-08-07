@@ -5,19 +5,22 @@ import { createClient } from '@/utils/supabase/server';
 export const dynamic = 'force-dynamic';
 
 // ── Constants ────────────────────────────────────────────────
-const GROQ_API_URL      = 'https://api.groq.com/openai/v1/chat/completions';
-const SAFE_MODEL        = 'llama3-8b-8192';   // always-valid fallback model
+const GROQ_API_URL = 'https://api.groq.com/openai/v1/chat/completions';
 
-// Only models confirmed active on the Groq API as of mid-2025.
-// Any model_name / ai_model value NOT in this set is silently replaced
-// with SAFE_MODEL so we never send an invalid model string to Groq.
+// Preferred production model — actively maintained and fast.
+// This is the strict fallback used whenever bot.model_name is
+// null, undefined, empty, or an unrecognised / deprecated identifier.
+const SAFE_MODEL = 'llama-3.1-8b-instant';
+
+// Active Groq models as of mid-2025. Anything outside this set
+// falls back to SAFE_MODEL so we never send a bad model string.
 const VALID_GROQ_MODELS = new Set([
-  'llama3-8b-8192',
-  'llama3-70b-8192',
-  'llama-3.1-8b-instant',
+  'llama-3.1-8b-instant',       // ← preferred default
   'llama-3.1-70b-versatile',
   'llama-3.3-70b-versatile',
   'llama-3.3-70b-specdec',
+  'llama3-8b-8192',
+  'llama3-70b-8192',
   'gemma2-9b-it',
   'mixtral-8x7b-32768',
 ]);
@@ -291,11 +294,16 @@ export async function POST(req: NextRequest) {
     }
 
     // ── 9. Resolve Groq API key ────────────────────────────────
-    // Check bot-specific key first, then fall back to env var.
+    // Prefer a bot-specific key stored in the DB; fall back to the
+    // server environment variable. If neither is present, return a
+    // clear 500 so the problem is immediately visible in logs.
     const groqApiKey = botData.groq_api_key?.trim() || process.env.GROQ_API_KEY?.trim() || '';
     if (!groqApiKey) {
-      console.error('[chat/route] MISSING GROQ API KEY — set GROQ_API_KEY in environment variables');
-      return NextResponse.json({ error: 'Groq API key not configured' }, { status: 500, headers: corsHeaders });
+      console.error('[GROQ_CHAT_CRASH]: GROQ_API_KEY is not configured on the server');
+      return NextResponse.json(
+        { error: 'Groq API key is not configured on the server.' },
+        { status: 500, headers: corsHeaders }
+      );
     }
 
     // ── 10. Resolve model — strict allowlist with safe fallback ─
@@ -461,11 +469,13 @@ export async function POST(req: NextRequest) {
     return NextResponse.json({ response: botReply }, { headers: corsHeaders });
 
   } catch (err: unknown) {
-    // Top-level safety net — catches anything not caught above
-    console.error('[CHAT_ROUTE_ERROR]:', err);
-    const msg = err instanceof Error ? err.message : String(err);
+    // Top-level safety net — catches anything not caught by the inner blocks.
+    // The [GROQ_CHAT_CRASH] tag makes this instantly greppable in Netlify /
+    // server logs so the root cause is never buried.
+    const message = err instanceof Error ? err.message : String(err);
+    console.error('[GROQ_CHAT_CRASH]:', (err as { message?: string })?.message || err);
     return NextResponse.json(
-      { error: 'Error processing your request', details: msg },
+      { error: message || 'Error processing request' },
       { status: 500, headers: corsHeaders }
     );
   }
