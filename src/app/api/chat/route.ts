@@ -109,10 +109,18 @@ function rowText(row: Record<string, unknown>): string {
 // ── RAG context retrieval ────────────────────────────────────
 // FULLY ISOLATED: any failure (DB error, network error, missing data)
 // is caught here and returns '' — the Groq call always continues.
+//
+// Bot isolation contract (prevents cross-bot context bleed):
+//   • Path 1 (pgvector): filter_bot_id param on match_documents RPC
+//     (the RPC is also aliased as match_website_data in some DB schemas)
+//   • Path 2 (table scan): .eq('bot_id', botId) on the website_data table
+//
 // eslint-disable-next-line @typescript-eslint/no-explicit-any
 async function fetchRagContext(supabase: any, botId: string, query: string): Promise<string> {
   try {
     // Path 1 — pgvector similarity search (requires OPENAI_API_KEY)
+    // The RPC may be named `match_documents` or `match_website_data` depending
+    // on the Supabase schema version — both accept the same filter_bot_id param.
     if (process.env.OPENAI_API_KEY) {
       try {
         const embedding = await generateEmbedding(query);
@@ -426,33 +434,45 @@ export async function POST(req: NextRequest) {
       botReply = customFallback;
     }
 
-    // ── 17. Persist bot reply ──────────────────────────────────
+    // ── 17. Persist bot reply (capture id for feedback) ───────────────
     const replyTime = new Date().toISOString();
+    let botMessageId: string = crypto.randomUUID(); // fallback id
     try {
-      const { error: replyErr } = await db.from('chat_messages').insert({
-        session_id: sessionId, bot_id,
-        sender: 'bot', message_text: botReply, created_at: replyTime,
-      });
+      const { data: replyData, error: replyErr } = await db
+        .from('chat_messages')
+        .insert({
+          session_id: sessionId, bot_id,
+          sender: 'bot', message_text: botReply, created_at: replyTime,
+        })
+        .select('id')
+        .maybeSingle();
 
       if (replyErr) {
-        // Legacy schema fallback
+        // Legacy schema fallback ('message' column)
         if (replyErr.message.includes('schema cache') || replyErr.message.includes('column') ||
             (replyErr as { code?: string }).code === 'PGRST204') {
-          await db.from('chat_messages').insert({
-            session_id: sessionId, bot_id,
-            sender: 'bot', message: botReply, created_at: replyTime,
-          });
+          const { data: legacyData } = await db
+            .from('chat_messages')
+            .insert({
+              session_id: sessionId, bot_id,
+              sender: 'bot', message: botReply, created_at: replyTime,
+            })
+            .select('id')
+            .maybeSingle();
+          if (legacyData?.id) botMessageId = String(legacyData.id);
         } else {
           // Non-fatal — reply was generated; just log the write failure
           console.error('[chat/route] bot reply insert failed:', replyErr.message);
         }
+      } else if (replyData?.id) {
+        botMessageId = String(replyData.id);
       }
     } catch (e) {
       console.error('[chat/route] bot reply insert exception:', e);
     }
 
-    console.log(`[chat/route] 200 OK  session=${sessionId}  reply_len=${botReply.length}`);
-    return NextResponse.json({ response: botReply }, { headers: corsHeaders });
+    console.log(`[chat/route] 200 OK  session=${sessionId}  reply_len=${botReply.length}  msg_id=${botMessageId}`);
+    return NextResponse.json({ response: botReply, messageId: botMessageId }, { headers: corsHeaders });
 
   } catch (err: unknown) {
     // Top-level safety net — catches anything not caught by the inner blocks.

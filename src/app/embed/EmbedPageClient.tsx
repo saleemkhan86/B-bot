@@ -4,7 +4,8 @@ import { useState, useEffect, useRef, useCallback } from 'react';
 
 // ── Types ─────────────────────────────────────────────────────────────────
 interface Message {
-  id: string;
+  id: string;          // local client-side UUID (for React keys)
+  dbId?: string;       // server-side DB row id (returned by /api/chat)
   sender: 'user' | 'bot';
   text: string;
 }
@@ -95,6 +96,8 @@ export default function EmbedPageClient({ botId }: { botId: string }) {
   const [inputText, setInputText]   = useState('');
   const [isSending, setIsSending]   = useState(false);
   const [isTyping,  setIsTyping]    = useState(false);
+  // Tracks per-message feedback: 'up' | 'down' | 'pending'
+  const [messageFeedback, setMessageFeedback] = useState<Record<string, 'up' | 'down' | 'pending'>>({});
 
   const messagesEndRef     = useRef<HTMLDivElement>(null);
   const inputRef           = useRef<HTMLInputElement>(null);
@@ -172,7 +175,8 @@ export default function EmbedPageClient({ botId }: { botId: string }) {
       if (res.ok) {
         const botText = data.response || data.message || data.text
           || "I didn't receive a valid response from the server.";
-        setMessages((p) => [...p, { id: generateId(), sender: 'bot', text: botText }]);
+        const botMsgId = generateId();
+        setMessages((p) => [...p, { id: botMsgId, dbId: data.messageId, sender: 'bot', text: botText }]);
       } else if (res.status === 429) {
         setMessages((p) => [...p, {
           id: generateId(), sender: 'bot',
@@ -196,6 +200,33 @@ export default function EmbedPageClient({ botId }: { botId: string }) {
       setIsSending(false);
     }
   }, [inputText, isSending, activeBotId, sessionId]);
+
+  // ── Send feedback (👍 / 👎) ───────────────────────────────────────────────
+  const sendFeedback = useCallback(async (msg: Message, rating: 'up' | 'down') => {
+    const localId = msg.id;
+    // Optimistic update
+    setMessageFeedback((prev) => ({ ...prev, [localId]: 'pending' }));
+    try {
+      await fetch('/api/chat/feedback', {
+        method:  'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          messageId: msg.dbId || localId,
+          sessionId,
+          botId: activeBotId,
+          rating,
+        }),
+      });
+      setMessageFeedback((prev) => ({ ...prev, [localId]: rating }));
+    } catch {
+      // Non-fatal: revert optimistic state
+      setMessageFeedback((prev) => {
+        const next = { ...prev };
+        delete next[localId];
+        return next;
+      });
+    }
+  }, [sessionId, activeBotId]);
 
   const handleKeyDown = (e: React.KeyboardEvent<HTMLInputElement>) => {
     if (e.key === 'Enter' && !e.shiftKey) sendMessage();
@@ -287,6 +318,12 @@ export default function EmbedPageClient({ botId }: { botId: string }) {
           background: rgba(0,0,0,0.12); border-radius: 4px;
         }
 
+        .bb-msg-wrapper {
+          display: flex; flex-direction: column;
+          align-items: flex-start;
+        }
+        .bb-msg-wrapper.user { align-items: flex-end; }
+
         .bb-msg {
           max-width: 80%; padding: 11px 15px;
           border-radius: 18px; font-size: 0.9rem; line-height: 1.55;
@@ -307,6 +344,25 @@ export default function EmbedPageClient({ botId }: { botId: string }) {
           box-shadow: 0 2px 5px rgba(0,0,0,0.04);
           animation: bb-fadein 0.18s ease both;
         }
+
+        /* ── Feedback buttons ────────────────────────────────────────────── */
+        .bb-feedback {
+          display: flex; gap: 4px; margin-top: 4px; margin-left: 2px;
+          animation: bb-fadein 0.2s ease both;
+        }
+        .bb-fb-btn {
+          background: none; border: 1px solid rgba(0,0,0,0.1);
+          border-radius: 20px; padding: 2px 8px; font-size: 0.75rem;
+          cursor: pointer; color: #71717a;
+          display: flex; align-items: center; gap: 3px;
+          transition: background 0.15s ease, border-color 0.15s ease, color 0.15s ease;
+        }
+        .bb-fb-btn:hover:not(:disabled) {
+          background: rgba(0,0,0,0.06); border-color: rgba(0,0,0,0.2);
+        }
+        .bb-fb-btn.active-up   { background: #dcfce7; border-color: #22c55e; color: #15803d; }
+        .bb-fb-btn.active-down { background: #fee2e2; border-color: #ef4444; color: #b91c1c; }
+        .bb-fb-btn:disabled { opacity: 0.5; cursor: default; }
 
         /* ── Loading skeleton ────────────────────────────────────────────── */
         .bb-skeleton {
@@ -442,11 +498,40 @@ export default function EmbedPageClient({ botId }: { botId: string }) {
           </div>
         ) : (
           <div id="bb-messages" aria-live="polite" aria-label="Chat messages">
-            {messages.map((msg) => (
-              <div key={msg.id} className={`bb-msg ${msg.sender}`}>
-                {msg.text}
-              </div>
-            ))}
+            {messages.map((msg) => {
+              const fb = messageFeedback[msg.id];
+              const isPending = fb === 'pending';
+              return (
+                <div key={msg.id} className={`bb-msg-wrapper ${msg.sender}`}>
+                  <div className={`bb-msg ${msg.sender}`}>
+                    {msg.text}
+                  </div>
+                  {/* Feedback buttons — only on bot messages, not the initial greeting */}
+                  {msg.sender === 'bot' && msg.id !== 'init' && (
+                    <div className="bb-feedback" role="group" aria-label="Rate this response">
+                      <button
+                        className={`bb-fb-btn${fb === 'up' ? ' active-up' : ''}`}
+                        onClick={() => !fb && sendFeedback(msg, 'up')}
+                        disabled={!!fb || isPending}
+                        aria-label="Thumbs up"
+                        title="Helpful"
+                      >
+                        👍
+                      </button>
+                      <button
+                        className={`bb-fb-btn${fb === 'down' ? ' active-down' : ''}`}
+                        onClick={() => !fb && sendFeedback(msg, 'down')}
+                        disabled={!!fb || isPending}
+                        aria-label="Thumbs down"
+                        title="Not helpful"
+                      >
+                        👎
+                      </button>
+                    </div>
+                  )}
+                </div>
+              );
+            })}
             {isTyping && (
               <div className="bb-typing" aria-label="Bot is typing">
                 <div className="bb-typing-dot" />
