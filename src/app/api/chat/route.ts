@@ -182,18 +182,20 @@ export async function POST(req: NextRequest) {
     // ── 1. Parse body ──────────────────────────────────────────
     let body: Record<string, unknown> = {};
     try {
-      const raw = await req.text();
-      body = raw ? (JSON.parse(raw) as Record<string, unknown>) : {};
+      body = await req.json();
     } catch {
       return NextResponse.json({ error: 'Invalid JSON body' }, { status: 400, headers: corsHeaders });
     }
 
     // ── 2. Extract + validate inputs ───────────────────────────
-    const bot_id     = String(body.botId ?? body.bot_id ?? body.bot ?? '').trim() || undefined;
+    const botIdParam = body.botId ?? body.bot_id ?? body.bot;
+    if (botIdParam === undefined || botIdParam === null || typeof botIdParam !== 'string' || !botIdParam.trim()) {
+      return NextResponse.json({ error: "Missing required parameter: botId" }, { status: 400 });
+    }
+    const bot_id     = String(botIdParam).trim();
     const rawMessage = String(body.message ?? body.message_text ?? body.prompt ?? body.text ?? '').trim();
     const rawSid     = String(body.sessionId ?? body.session_id ?? body.session ?? '').trim();
 
-    if (!bot_id)     return NextResponse.json({ error: 'Missing botId'   }, { status: 400, headers: corsHeaders });
     if (!rawMessage) return NextResponse.json({ error: 'Missing message' }, { status: 400, headers: corsHeaders });
 
     // ── 3. Session ID – sanitise to valid UUID ──────────────────
@@ -297,13 +299,10 @@ export async function POST(req: NextRequest) {
     }
 
     // ── 10. Resolve model ─────────────────────────────────────────────────
-    // Use the bot's configured model only if it is set AND does not contain
-    // the legacy '8192' context-window suffix (which indicates an older,
-    // deprecated model identifier). Otherwise fall back to the current
-    // production model unconditionally.
-    const modelName = (botData.model_name && !botData.model_name.includes('8192'))
-      ? botData.model_name.trim()
-      : 'llama-3.1-8b-instant';
+    let modelName = botData.model_name;
+    if (!modelName || modelName.includes("8192") || modelName.includes("llama3-")) {
+      modelName = "llama-3.1-8b-instant";
+    }
     const activeModel = modelName;
     console.log(`[chat/route] model resolved: "${botData.model_name}" → "${activeModel}"`);
 
