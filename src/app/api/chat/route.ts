@@ -270,12 +270,9 @@ export async function POST(req: NextRequest) {
           .eq('id', bot_id)
           .maybeSingle();
 
-        if (botErr) {
-          console.error('[chat/route] bot fetch error:', botErr.message);
-          return NextResponse.json({ error: `Bot fetch failed: ${botErr.message}` }, { status: 500, headers: corsHeaders });
-        }
-        if (!data) {
-          return NextResponse.json({ error: 'Bot not found' }, { status: 404, headers: corsHeaders });
+        if (botErr || !data) {
+          console.error("[BOT_FETCH_ERROR]:", botErr);
+          return NextResponse.json({ error: "Failed to locate configured bot instance." }, { status: 404 });
         }
         botData = data as BotDataInfo;
         setCachedBot(bot_id, botData);
@@ -299,12 +296,11 @@ export async function POST(req: NextRequest) {
     }
 
     // ── 10. Resolve model ─────────────────────────────────────────────────
-    let modelName = botData.model_name;
-    if (!modelName || modelName.includes("8192") || modelName.includes("llama3-")) {
-      modelName = "llama-3.1-8b-instant";
-    }
+    const modelName = (botData?.model_name && !botData.model_name.includes('8192')) 
+      ? botData.model_name 
+      : 'llama-3.1-8b-instant';
     const activeModel = modelName;
-    console.log(`[chat/route] model resolved: "${botData.model_name}" → "${activeModel}"`);
+    console.log(`[chat/route] model resolved: "${botData?.model_name}" → "${activeModel}"`);
 
     // ── 11. Resolve temperature ────────────────────────────────
     const rawTemp    = botData.temperature;
