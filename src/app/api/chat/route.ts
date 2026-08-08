@@ -324,7 +324,10 @@ export async function POST(req: NextRequest) {
     // If everything fails, ragContext = '' and we continue to Groq.
     let ragContext = '';
     try {
-      const supabase = await createClient();
+      const supabase = createSupabaseClient(
+        process.env.NEXT_PUBLIC_SUPABASE_URL!,
+        process.env.SUPABASE_SERVICE_ROLE_KEY || process.env.NEXT_PUBLIC_SUPABASE_ANON_KEY!
+      );
       ragContext = await fetchRagContext(supabase, bot_id, trimmed);
     } catch (e) {
       console.warn('[chat/route] RAG retrieval failed — continuing without context:', e);

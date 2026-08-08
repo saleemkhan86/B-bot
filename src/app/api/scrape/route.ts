@@ -1,6 +1,7 @@
 import { NextResponse } from 'next/server';
 import { createServerClient } from '@supabase/ssr';
 import { cookies } from 'next/headers';
+import { createClient } from '@supabase/supabase-js';
 import * as cheerio from 'cheerio';
 
 export const dynamic = 'force-dynamic';
@@ -187,8 +188,14 @@ export async function POST(req: Request) {
       console.warn('OPENAI_API_KEY is not defined. Skipping embedding generation.');
     }
 
+    // Initialize Supabase admin client using service role key to bypass RLS
+    const dbClient = createClient(
+      process.env.NEXT_PUBLIC_SUPABASE_URL!,
+      process.env.SUPABASE_SERVICE_ROLE_KEY || process.env.NEXT_PUBLIC_SUPABASE_ANON_KEY!
+    );
+
     // Ensure the user exists in public.users to prevent foreign key errors
-    const { error: userUpsertError } = await supabase
+    const { error: userUpsertError } = await dbClient
       .from('users')
       .upsert({
         id: user.id,
@@ -204,7 +211,7 @@ export async function POST(req: Request) {
     }
 
     // Upsert the 'bots' table with the provided bot_id, associating it with the user and the scraped data
-    const { error: dbError } = await supabase
+    const { error: dbError } = await dbClient
       .from('bots')
       .upsert({ 
         id: bot_id, 
@@ -232,8 +239,8 @@ export async function POST(req: Request) {
       }
 
       // Clear any old records for this bot in website_data first, then insert new one
-      await supabase.from('website_data').delete().eq('bot_id', bot_id);
-      const { error: insertError } = await supabase
+      await dbClient.from('website_data').delete().eq('bot_id', bot_id);
+      const { error: insertError } = await dbClient
         .from('website_data')
         .insert(insertPayload);
 
