@@ -266,7 +266,7 @@ export async function POST(req: NextRequest) {
       try {
         const { data, error: botErr } = await db
           .from('bots')
-          .select('website_data, system_prompt, ai_model, model_name, temperature, fallback_response, groq_api_key')
+          .select('id, name, system_prompt, temperature, model_name')
           .eq('id', bot_id)
           .maybeSingle();
 
@@ -333,15 +333,27 @@ export async function POST(req: NextRequest) {
       ragContext = '';
     }
 
-    // Supplement with bot-row website_data blob (secondary, lower priority)
-    let directContext = '';
+    // Retrieve Context from website_data Table Separately
+    let retrievedContext = "";
     try {
-      const wd = botData.website_data;
-      if (wd) directContext = typeof wd === 'string' ? wd.trim() : JSON.stringify(wd);
-    } catch { directContext = ''; }
+      const supabase = createSupabaseClient(
+        process.env.NEXT_PUBLIC_SUPABASE_URL!,
+        process.env.SUPABASE_SERVICE_ROLE_KEY || process.env.NEXT_PUBLIC_SUPABASE_ANON_KEY!
+      );
+      const { data: siteData } = await supabase
+        .from('website_data')
+        .select('content')
+        .eq('bot_id', bot_id);
+        
+      if (siteData && siteData.length > 0) {
+        retrievedContext = siteData.map((d: any) => d.content || "").join("\n");
+      }
+    } catch (ragError) {
+      console.warn("[RAG WARNING]: Defaulting to empty context.", ragError);
+    }
 
-    // Prefer RAG chunks; website_data blob is a fallback if RAG returned nothing
-    const combinedContext = [ragContext, directContext].filter(Boolean).join('\n\n---\n\n');
+    // Prefer RAG chunks; website_data rows is a fallback if RAG returned nothing
+    const combinedContext = [ragContext, retrievedContext].filter(Boolean).join('\n\n---\n\n');
     console.log(`[chat/route] context length: ${combinedContext.length} chars`);
 
     // ── 14. Build conversation history ────────────────────────
