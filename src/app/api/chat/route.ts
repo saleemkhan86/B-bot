@@ -106,21 +106,30 @@ function rowText(row: Record<string, unknown>): string {
   ).trim();
 }
 
+// ── Keyword similarity scorer ────────────────────────────────
+// Scores a chunk by counting how many unique query words appear in it.
+// Used as a lightweight relevance filter when pgvector is unavailable.
+function keywordScore(chunk: string, queryWords: string[]): number {
+  const lower = chunk.toLowerCase();
+  return queryWords.reduce((score, w) => score + (lower.includes(w) ? 1 : 0), 0);
+}
+
 // ── RAG context retrieval ────────────────────────────────────
 // FULLY ISOLATED: any failure (DB error, network error, missing data)
 // is caught here and returns '' — the Groq call always continues.
 //
 // Bot isolation contract (prevents cross-bot context bleed):
 //   • Path 1 (pgvector): filter_bot_id param on match_documents RPC
-//     (the RPC is also aliased as match_website_data in some DB schemas)
 //   • Path 2 (table scan): .eq('bot_id', botId) on the website_data table
+//
+// Context cap: 3,000 characters total across all retrieved chunks.
 //
 // eslint-disable-next-line @typescript-eslint/no-explicit-any
 async function fetchRagContext(supabase: any, botId: string, query: string): Promise<string> {
+  const MAX_CONTEXT_CHARS = 3000;
+
   try {
     // Path 1 — pgvector similarity search (requires OPENAI_API_KEY)
-    // The RPC may be named `match_documents` or `match_website_data` depending
-    // on the Supabase schema version — both accept the same filter_bot_id param.
     if (process.env.OPENAI_API_KEY) {
       try {
         const embedding = await generateEmbedding(query);
@@ -128,13 +137,20 @@ async function fetchRagContext(supabase: any, botId: string, query: string): Pro
           const { data: docs, error } = await supabase.rpc('match_documents', {
             query_embedding: embedding,
             match_threshold: 0.5,
-            match_count: 6,
+            match_count: 8,
             filter_bot_id: botId,
           });
           if (error) {
             console.warn('[RAG] pgvector RPC error:', error.message);
           } else if (docs && docs.length > 0) {
-            const ctx = (docs as Record<string, unknown>[]).map(rowText).filter(Boolean).join('\n\n---\n\n');
+            // Cap total context at MAX_CONTEXT_CHARS
+            let ctx = '';
+            for (const doc of docs as Record<string, unknown>[]) {
+              const t = rowText(doc);
+              if (!t) continue;
+              if (ctx.length + t.length + 4 > MAX_CONTEXT_CHARS) break;
+              ctx += (ctx ? '\n\n---\n\n' : '') + t;
+            }
             console.log(`[RAG] vector search: ${docs.length} docs, ${ctx.length} chars`);
             return ctx;
           }
@@ -144,13 +160,13 @@ async function fetchRagContext(supabase: any, botId: string, query: string): Pro
       }
     }
 
-    // Path 2 — direct table scan (no embeddings needed)
+    // Path 2 — direct table scan with keyword-similarity ranking
     try {
       const { data: chunks, error } = await supabase
         .from('website_data')
-        .select('content, text, raw_text, scraped_content, data')
-        .eq('bot_id', botId)
-        .limit(6);
+        .select('content, url, title')
+        .eq('bot_id', botId)       // strict bot isolation
+        .limit(50);                // fetch candidates, then rank
 
       if (error) {
         console.warn(`[RAG] table scan error for bot ${botId}: ${error.message}`);
@@ -160,15 +176,36 @@ async function fetchRagContext(supabase: any, botId: string, query: string): Pro
         console.log(`[RAG] no website_data rows for bot ${botId}`);
         return '';
       }
-      const ctx = (chunks as Record<string, unknown>[]).map(rowText).filter(Boolean).join('\n\n---\n\n');
-      console.log(`[RAG] table scan: ${chunks.length} rows, ${ctx.length} chars`);
+
+      // Score each chunk by keyword overlap with the query
+      const queryWords = query
+        .toLowerCase()
+        .split(/\W+/)
+        .filter((w) => w.length > 2);
+
+      type ChunkRecord = { content?: string; url?: string; title?: string };
+      const scored = (chunks as ChunkRecord[])
+        .map((row) => ({
+          text: (row.content ?? '').trim(),
+          score: keywordScore(row.content ?? '', queryWords),
+        }))
+        .filter((r) => r.text.length > 0)
+        .sort((a, b) => b.score - a.score);
+
+      // Accumulate top chunks up to MAX_CONTEXT_CHARS
+      let ctx = '';
+      for (const { text } of scored) {
+        if (ctx.length + text.length + 4 > MAX_CONTEXT_CHARS) break;
+        ctx += (ctx ? '\n\n---\n\n' : '') + text;
+      }
+
+      console.log(`[RAG] table scan: ${chunks.length} rows → ${scored.length} scored, ${ctx.length} chars`);
       return ctx;
     } catch (e) {
       console.warn('[RAG] table scan exception:', e);
       return '';
     }
   } catch (outer) {
-    // Outermost safety net — RAG must never kill the chat response
     console.error('[RAG] unhandled exception — returning empty context:', outer);
     return '';
   }
@@ -329,28 +366,7 @@ export async function POST(req: NextRequest) {
       ragContext = '';
     }
 
-    // Retrieve Context from website_data Table Separately
-    let retrievedContext = "";
-    try {
-      const supabase = createSupabaseClient(
-        process.env.NEXT_PUBLIC_SUPABASE_URL!,
-        process.env.SUPABASE_SERVICE_ROLE_KEY || process.env.NEXT_PUBLIC_SUPABASE_ANON_KEY!
-      );
-      const { data: siteData } = await supabase
-        .from('website_data')
-        .select('content')
-        .eq('bot_id', bot_id);
-        
-      if (siteData && siteData.length > 0) {
-        retrievedContext = siteData.map((d: any) => d.content || "").join("\n");
-      }
-    } catch (ragError) {
-      console.warn("[RAG WARNING]: Defaulting to empty context.", ragError);
-    }
-
-    // Prefer RAG chunks; website_data rows is a fallback if RAG returned nothing
-    const combinedContext = [ragContext, retrievedContext].filter(Boolean).join('\n\n---\n\n');
-    console.log(`[chat/route] context length: ${combinedContext.length} chars`);
+    console.log(`[chat/route] context length: ${ragContext.length} chars`);
 
     // ── 14. Build conversation history ────────────────────────
     let history: { role: string; content: string }[] = [];
@@ -383,17 +399,35 @@ export async function POST(req: NextRequest) {
       console.warn('[chat/route] history exception (ignoring):', e);
     }
 
-    // ── 15. Build system prompt ────────────────────────────────
-    const systemPrompt = [
-      systemPromptBase,
-      LEAD_CAPTURE_INSTRUCTION,
-      combinedContext
-        ? `--- Knowledge Base Context ---\n${combinedContext}`
-        : '',
-    ]
-      .filter(Boolean)
-      .join('\n\n')
-      .trim();
+    // ── 15. Build system prompt (SiteGPT-style) ───────────────
+    // If context is available, inject it into a strict RAG template.
+    // Otherwise fall back to the bot's custom system prompt.
+    let systemPrompt: string;
+    if (ragContext) {
+      systemPrompt = [
+        'You are an AI customer support agent for this website. Answer the user using ONLY the provided context snippets below:',
+        '',
+        '--- CONTEXT START ---',
+        ragContext,
+        '--- CONTEXT END ---',
+        '',
+        "If the answer is not in the context, politely state that you don't know and offer to connect the user with a human support agent.",
+        '',
+        LEAD_CAPTURE_INSTRUCTION,
+        '',
+        systemPromptBase,
+      ]
+        .join('\n')
+        .trim();
+    } else {
+      systemPrompt = [
+        systemPromptBase,
+        LEAD_CAPTURE_INSTRUCTION,
+      ]
+        .filter(Boolean)
+        .join('\n\n')
+        .trim();
+    }
 
     // ── 16. Call Groq ──────────────────────────────────────────
     // Every message content field is validated — Groq rejects empty strings.

@@ -6,6 +6,7 @@ import * as cheerio from 'cheerio';
 
 export const dynamic = 'force-dynamic';
 
+// ── CORS ──────────────────────────────────────────────────────
 function getCorsHeaders(req: Request) {
   const origin = req.headers.get('origin');
   const allowedOrigins = [
@@ -13,17 +14,16 @@ function getCorsHeaders(req: Request) {
     'http://localhost:5173',
     'http://localhost:3000',
     'http://127.0.0.1:5173',
-    'http://127.0.0.1:3000'
+    'http://127.0.0.1:3000',
   ];
 
-  let allowedOrigin = 'https://estateflow11.netlify.app'; // fallback
+  let allowedOrigin = 'https://estateflow11.netlify.app';
   if (origin) {
-    const isAllowed = allowedOrigins.includes(origin) ||
+    const isAllowed =
+      allowedOrigins.includes(origin) ||
       origin.startsWith('http://localhost:') ||
       origin.startsWith('http://127.0.0.1:');
-    if (isAllowed) {
-      allowedOrigin = origin;
-    }
+    if (isAllowed) allowedOrigin = origin;
   }
 
   return {
@@ -35,46 +35,122 @@ function getCorsHeaders(req: Request) {
 }
 
 export async function OPTIONS(req: Request) {
-  return new NextResponse(null, {
-    status: 200,
-    headers: getCorsHeaders(req),
-  });
+  return new NextResponse(null, { status: 200, headers: getCorsHeaders(req) });
 }
 
-async function generateEmbedding(text: string): Promise<number[] | null> {
-  const apiKey = process.env.OPENAI_API_KEY;
-  if (!apiKey) {
-    console.error('Embedding generation failed: OPENAI_API_KEY is not defined.');
+// ── Semantic Text Chunker ─────────────────────────────────────
+// Splits cleaned text into overlapping chunks (~800 chars, 150-char overlap).
+function chunkText(text: string, chunkSize = 800, overlap = 150): string[] {
+  const chunks: string[] = [];
+  let start = 0;
+  while (start < text.length) {
+    const end = Math.min(start + chunkSize, text.length);
+    const chunk = text.slice(start, end).trim();
+    if (chunk.length > 0) chunks.push(chunk);
+    if (end === text.length) break;
+    start += chunkSize - overlap;
+  }
+  return chunks;
+}
+
+// ── HTML → clean text ─────────────────────────────────────────
+function extractText(html: string): { title: string; text: string } {
+  const $ = cheerio.load(html);
+  const title = $('title').first().text().trim() || $('h1').first().text().trim() || '';
+  // Strip noise elements
+  $('script, style, nav, footer, header, noscript, iframe, form').remove();
+  const bodyText = $('body').text() || $.text();
+  const text = bodyText.replace(/\s+/g, ' ').trim();
+  return { title, text };
+}
+
+// ── Internal link extractor ───────────────────────────────────
+function extractInternalLinks(html: string, baseUrl: URL): string[] {
+  const $ = cheerio.load(html);
+  const seen = new Set<string>();
+  const links: string[] = [];
+
+  $('a[href]').each((_, el) => {
+    const href = $(el).attr('href') || '';
+    try {
+      const resolved = new URL(href, baseUrl.href);
+      if (
+        resolved.hostname === baseUrl.hostname &&
+        resolved.protocol.startsWith('http') &&
+        !resolved.pathname.match(/\.(pdf|jpg|jpeg|png|gif|svg|css|js|zip|xml)$/i)
+      ) {
+        const clean = resolved.origin + resolved.pathname;
+        if (!seen.has(clean)) {
+          seen.add(clean);
+          links.push(clean);
+        }
+      }
+    } catch {
+      // Ignore unparseable hrefs
+    }
+  });
+
+  return links;
+}
+
+// ── Sitemap parser ────────────────────────────────────────────
+async function fetchSitemapUrls(baseUrl: URL): Promise<string[]> {
+  try {
+    const sitemapUrl = `${baseUrl.origin}/sitemap.xml`;
+    const res = await fetch(sitemapUrl, {
+      headers: { 'User-Agent': 'BBot-Crawler/1.0' },
+      signal: AbortSignal.timeout(8000),
+    });
+    if (!res.ok) return [];
+    const xml = await res.text();
+    const matches = [...xml.matchAll(/<loc>(.*?)<\/loc>/gi)].map((m) => m[1].trim());
+    return matches
+      .filter((u) => {
+        try { return new URL(u).hostname === baseUrl.hostname; }
+        catch { return false; }
+      })
+      .slice(0, 50);
+  } catch {
+    return [];
+  }
+}
+
+// ── Fetch a single page ───────────────────────────────────────
+async function fetchPage(url: string): Promise<string | null> {
+  try {
+    const res = await fetch(url, {
+      headers: {
+        'User-Agent':
+          'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36',
+      },
+      signal: AbortSignal.timeout(12000),
+    });
+    if (!res.ok) return null;
+    return await res.text();
+  } catch {
     return null;
   }
+}
 
+// ── Embedding (optional) ──────────────────────────────────────
+async function generateEmbedding(text: string): Promise<number[] | null> {
+  const apiKey = process.env.OPENAI_API_KEY;
+  if (!apiKey) return null;
   try {
     const res = await fetch('https://api.openai.com/v1/embeddings', {
       method: 'POST',
-      headers: {
-        'Content-Type': 'application/json',
-        'Authorization': `Bearer ${apiKey}`,
-      },
-      body: JSON.stringify({
-        input: text,
-        model: 'text-embedding-3-small',
-      }),
+      headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${apiKey}` },
+      body: JSON.stringify({ input: text, model: 'text-embedding-3-small' }),
     });
-
-    if (!res.ok) {
-      const errorText = await res.text();
-      console.error(`OpenAI Embedding API returned status ${res.status}:`, errorText);
-      return null;
-    }
-
+    if (!res.ok) return null;
     const data = await res.json();
-    return data.data?.[0]?.embedding || null;
-  } catch (err) {
-    console.error('Error calling OpenAI embedding API:', err);
+    return data.data?.[0]?.embedding ?? null;
+  } catch {
     return null;
   }
 }
 
+// ── POST /api/scrape ──────────────────────────────────────────
 export async function POST(req: Request) {
   const corsHeaders = getCorsHeaders(req);
 
@@ -82,46 +158,45 @@ export async function POST(req: Request) {
     const body = await req.json();
     const { website_url, bot_id } = body;
 
-    if (!website_url || !bot_id) {
+    // Validate — bot_id is required; reject missing
+    if (!bot_id) {
       return NextResponse.json(
-        { error: 'Missing website_url or bot_id' },
+        { error: 'Missing required field: bot_id' },
+        { status: 400, headers: corsHeaders }
+      );
+    }
+    if (!website_url) {
+      return NextResponse.json(
+        { error: 'Missing required field: website_url' },
         { status: 400, headers: corsHeaders }
       );
     }
 
-    // Initialize Supabase server client using service role key if available to bypass RLS
-    const supabaseKey = process.env.SUPABASE_SERVICE_ROLE_KEY || 
-                        process.env.NEXT_PUBLIC_SUPABASE_ANON_KEY || 
-                        process.env.NEXT_PUBLIC_SUPABASE_PUBLISHABLE_KEY!;
-    
+    // ── Auth ────────────────────────────────────────────────
+    const supabaseKey =
+      process.env.SUPABASE_SERVICE_ROLE_KEY ||
+      process.env.NEXT_PUBLIC_SUPABASE_ANON_KEY ||
+      process.env.NEXT_PUBLIC_SUPABASE_PUBLISHABLE_KEY!;
+
     const cookieStore = await cookies();
     const supabase = createServerClient(
       process.env.NEXT_PUBLIC_SUPABASE_URL!,
       supabaseKey,
       {
         cookies: {
-          getAll() {
-            return cookieStore.getAll();
-          },
+          getAll() { return cookieStore.getAll(); },
           setAll(cookiesToSet) {
             try {
-              cookiesToSet.forEach(({ name, value, options }) => {
-                cookieStore.set(name, value, options);
-              });
-            } catch {
-              // Ignore cookie setting errors
-            }
+              cookiesToSet.forEach(({ name, value, options }) =>
+                cookieStore.set(name, value, options)
+              );
+            } catch { /* ignore */ }
           },
         },
       }
     );
 
-    // Authenticate the user session using getUser()
-    const {
-      data: { user },
-      error: authError,
-    } = await supabase.auth.getUser();
-
+    const { data: { user }, error: authError } = await supabase.auth.getUser();
     if (authError || !user) {
       return NextResponse.json(
         { error: 'Unauthorized. Please log in.' },
@@ -129,149 +204,153 @@ export async function POST(req: Request) {
       );
     }
 
-    // 2. Crawler & Parser Implementation
-    let htmlText = '';
-    try {
-      // Use standard fetch to retrieve raw HTML
-      const response = await fetch(website_url, {
-        headers: {
-          'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/115.0.0.0 Safari/537.36',
-        },
-      });
-
-      if (!response.ok) {
-        if (response.status === 403 || response.status === 404) {
-          throw new Error(`Website blocked the request or page not found (Status: ${response.status}).`);
-        }
-        throw new Error(`Failed to fetch website: ${response.status} ${response.statusText}`);
-      }
-
-      htmlText = await response.text();
-    } catch (fetchError) {
-      const err = fetchError as Error;
-      console.error('Scraping error:', err);
-      return NextResponse.json(
-        { error: `Sync failed: ${err.message || 'Could not access the website.'}` },
-        { status: 422, headers: corsHeaders }
-      );
-    }
-
-    // Load the HTML into Cheerio
-    const $ = cheerio.load(htmlText);
-
-    // Strip out all functional code or structural junk
-    $('script, style, nav, header, footer, form, noscript, iframe').remove();
-
-    // Extract the remaining text from the <body> tag
-    const bodyText = $('body').text() || $.text();
-
-    // Clean up extra white spaces
-    let cleanedText = bodyText.replace(/\s+/g, ' ').trim();
-
-    // Limit the total string length to a maximum of 300,000 characters
-    const MAX_LENGTH = 300000;
-    if (cleanedText.length > MAX_LENGTH) {
-      cleanedText = cleanedText.substring(0, MAX_LENGTH);
-    }
-
-    // Generate the embedding for the cleaned text
-    let embedding: number[] | null = null;
-    if (process.env.OPENAI_API_KEY) {
-      embedding = await generateEmbedding(cleanedText);
-      if (!embedding) {
-        return NextResponse.json(
-          { error: 'Failed to generate embeddings for website content.' },
-          { status: 500, headers: corsHeaders }
-        );
-      }
-    } else {
-      console.warn('OPENAI_API_KEY is not defined. Skipping embedding generation.');
-    }
-
-    // Initialize Supabase admin client using service role key to bypass RLS
+    // ── Admin DB client ────────────────────────────────────
     const dbClient = createClient(
       process.env.NEXT_PUBLIC_SUPABASE_URL!,
       process.env.SUPABASE_SERVICE_ROLE_KEY || process.env.NEXT_PUBLIC_SUPABASE_ANON_KEY!
     );
 
-    // Ensure the user exists in public.users to prevent foreign key errors
-    const { error: userUpsertError } = await dbClient
+    // Sync user record to prevent foreign-key errors
+    await dbClient
       .from('users')
-      .upsert({
-        id: user.id,
-        email: user.email,
-      }, { onConflict: 'id' });
+      .upsert({ id: user.id, email: user.email }, { onConflict: 'id' });
 
-    if (userUpsertError) {
-      console.error('Failed to sync user into public.users:', userUpsertError);
-      return NextResponse.json(
-        { error: `Failed to create user record: ${userUpsertError.message}` },
-        { status: 500, headers: corsHeaders }
-      );
-    }
-
-    // Upsert the 'bots' table with the provided bot_id, associating it with the user and the scraped data
-    const { error: dbError } = await dbClient
-      .from('bots')
-      .upsert({ 
-        id: bot_id, 
-        user_id: user.id, 
-        website_url: website_url, 
-        website_data: cleanedText 
-      }, { onConflict: 'id' });
-
-    if (dbError) {
-      console.error('Database bots update error:', dbError);
-      return NextResponse.json(
-        { error: `Failed to save bot config: ${dbError.message}` },
-        { status: 500, headers: corsHeaders }
-      );
-    }
-
-    // Insert or upsert into the 'website_data' table
+    // ── Parse and validate URL ─────────────────────────────
+    let baseUrl: URL;
     try {
-      const insertPayload: any = {
-        bot_id: bot_id,
-        content: cleanedText,
-      };
-      if (embedding) {
-        insertPayload.embedding = embedding;
+      baseUrl = new URL(website_url);
+    } catch {
+      return NextResponse.json(
+        { error: 'Invalid website_url provided.' },
+        { status: 400, headers: corsHeaders }
+      );
+    }
+
+    // ── Fetch root page ────────────────────────────────────
+    const rootHtml = await fetchPage(baseUrl.href);
+    if (!rootHtml) {
+      return NextResponse.json(
+        { error: `Could not fetch the website. Check the URL and try again.` },
+        { status: 422, headers: corsHeaders }
+      );
+    }
+
+    // ── Discover subpages: sitemap → internal links ────────
+    let candidateUrls: string[] = await fetchSitemapUrls(baseUrl);
+    if (candidateUrls.length === 0) {
+      candidateUrls = extractInternalLinks(rootHtml, baseUrl);
+    }
+
+    // Root + up to 9 subpages = 10 pages max
+    const MAX_PAGES = 10;
+    const rootHref = baseUrl.origin + baseUrl.pathname;
+    const subPages = candidateUrls
+      .filter((u) => u !== rootHref)
+      .slice(0, MAX_PAGES - 1);
+
+    const pagesToScrape: string[] = [baseUrl.href, ...subPages];
+    console.log(`[scrape] bot=${bot_id} pages to crawl: ${pagesToScrape.length}`);
+
+    // ── Clear previous scraped data for this bot ───────────
+    try {
+      await dbClient.from('website_data').delete().eq('bot_id', bot_id);
+    } catch (delErr) {
+      console.warn('[scrape] Could not clear old website_data rows:', delErr);
+    }
+
+    // ── Crawl, extract, chunk ──────────────────────────────
+    interface ChunkRow {
+      bot_id: string;
+      url: string;
+      title: string;
+      content: string;
+      embedding?: number[];
+    }
+
+    const allChunks: ChunkRow[] = [];
+
+    for (const pageUrl of pagesToScrape) {
+      let html: string | null;
+      if (pageUrl === baseUrl.href) {
+        html = rootHtml; // already fetched
+      } else {
+        html = await fetchPage(pageUrl);
       }
 
-      // Clear any old records for this bot in website_data first, then insert new one
-      await dbClient.from('website_data').delete().eq('bot_id', bot_id);
-      const { error: insertError } = await dbClient
-        .from('website_data')
-        .insert(insertPayload);
+      if (!html) {
+        console.warn(`[scrape] Skipping unreachable page: ${pageUrl}`);
+        continue;
+      }
 
-      if (insertError) {
-        console.error('Supabase website_data insert failed:', insertError);
+      const { title, text } = extractText(html);
+      if (!text || text.length < 50) {
+        console.warn(`[scrape] Skipping thin content page: ${pageUrl}`);
+        continue;
+      }
+
+      const chunks = chunkText(text, 800, 150);
+      console.log(`[scrape] ${pageUrl} → ${chunks.length} chunks`);
+
+      for (const chunk of chunks) {
+        const row: ChunkRow = { bot_id, url: pageUrl, title, content: chunk };
+
+        if (process.env.OPENAI_API_KEY) {
+          const emb = await generateEmbedding(chunk);
+          if (emb) row.embedding = emb;
+        }
+
+        allChunks.push(row);
+      }
+    }
+
+    if (allChunks.length === 0) {
+      return NextResponse.json(
+        { error: 'No readable content found on the provided website.' },
+        { status: 422, headers: corsHeaders }
+      );
+    }
+
+    // ── Batch insert chunks (50 per batch) ─────────────────
+    const BATCH_SIZE = 50;
+    for (let i = 0; i < allChunks.length; i += BATCH_SIZE) {
+      const batch = allChunks.slice(i, i + BATCH_SIZE);
+      const { error: insertErr } = await dbClient.from('website_data').insert(batch);
+      if (insertErr) {
+        console.error(`[scrape] Chunk insert error (batch ${Math.floor(i / BATCH_SIZE)}):`, insertErr);
         return NextResponse.json(
-          { error: `Database save failed: ${insertError.message}` },
+          { error: `Database save failed: ${insertErr.message}` },
           { status: 500, headers: corsHeaders }
         );
       }
-    } catch (dbErr: any) {
-      console.error('Exception during database insert into website_data:', dbErr);
-      return NextResponse.json(
-        { error: `Database operation threw an exception: ${dbErr.message || dbErr}` },
-        { status: 500, headers: corsHeaders }
-      );
     }
 
+    // ── Update bots table ──────────────────────────────────
+    const { error: botErr } = await dbClient
+      .from('bots')
+      .upsert({ id: bot_id, user_id: user.id, website_url }, { onConflict: 'id' });
+    if (botErr) console.error('[scrape] bots upsert error:', botErr);
+
+    const totalChars = allChunks.reduce((s, c) => s + c.content.length, 0);
+    console.log(
+      `[scrape] Done — bot=${bot_id} pages=${pagesToScrape.length} chunks=${allChunks.length} chars=${totalChars}`
+    );
+
     return NextResponse.json(
-      { 
-        success: true, 
-        website_data: cleanedText 
+      {
+        success: true,
+        pages_crawled: pagesToScrape.length,
+        chunks_saved: allChunks.length,
+        total_chars: totalChars,
       },
       { status: 200, headers: corsHeaders }
     );
-
-  } catch (err: any) {
-    console.error('Unexpected error in /api/scrape:', err);
+  } catch (err: unknown) {
+    const message = err instanceof Error ? err.message : String(err);
+    console.error('[scrape] Unexpected error:', message);
     return NextResponse.json(
-      { error: `An unexpected error occurred: ${err.message || err}` },
+      { error: `An unexpected error occurred: ${message}` },
       { status: 500, headers: corsHeaders }
     );
   }
 }
+
