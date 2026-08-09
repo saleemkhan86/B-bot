@@ -402,6 +402,7 @@ export async function POST(req: NextRequest) {
     // ── 15. Build system prompt (SiteGPT-style) ───────────────
     // If context is available, inject it into a strict RAG template.
     // Otherwise fall back to the bot's custom system prompt.
+    const leadCaptured = body.leadCaptured === true || body.lead_captured === true;
     let systemPrompt: string;
     if (ragContext) {
       systemPrompt = [
@@ -413,16 +414,17 @@ export async function POST(req: NextRequest) {
         '',
         "If the answer is not in the context, politely state that you don't know and offer to connect the user with a human support agent.",
         '',
-        LEAD_CAPTURE_INSTRUCTION,
+        leadCaptured ? '' : LEAD_CAPTURE_INSTRUCTION,
         '',
         systemPromptBase,
       ]
+        .filter(Boolean)
         .join('\n')
         .trim();
     } else {
       systemPrompt = [
         systemPromptBase,
-        LEAD_CAPTURE_INSTRUCTION,
+        leadCaptured ? '' : LEAD_CAPTURE_INSTRUCTION,
       ]
         .filter(Boolean)
         .join('\n\n')

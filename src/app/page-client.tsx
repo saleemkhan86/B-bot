@@ -51,7 +51,7 @@ import {
 } from "lucide-react";
 
 // Navigation Tabs
-type Tab = "overview" | "factory" | "design" | "logs" | "settings" | "account";
+type Tab = "overview" | "factory" | "design" | "logs" | "leads" | "settings" | "account";
 
 interface BotRecord {
   id: string;
@@ -256,6 +256,25 @@ export default function Dashboard() {
   const [uploading, setUploading] = useState(false);
   const [uploadMessage, setUploadMessage] = useState<{ type: "success" | "error"; text: string } | null>(null);
 
+  // Web Scraper State
+  const [scrapeUrl, setScrapeUrl] = useState("");
+  const [scraping, setScraping] = useState(false);
+  const [scrapeMessage, setScrapeMessage] = useState<{ type: "success" | "error"; text: string } | null>(null);
+
+  // Human Handoffs / Leads State
+  interface LeadRecord {
+    id: string;
+    bot_id: string;
+    session_id?: string | null;
+    email?: string | null;
+    name?: string | null;
+    user_query?: string | null;
+    status: 'pending' | 'resolved';
+    created_at: string;
+  }
+  const [leads, setLeads] = useState<LeadRecord[]>([]);
+  const [loadingLeads, setLoadingLeads] = useState(false);
+
   // 1. Initial Load & Auth Check
   useEffect(() => {
     let isMounted = true;
@@ -385,14 +404,64 @@ export default function Dashboard() {
     }
   }, []);
 
+  // 5. Fetch Leads for currentBotId
+  const loadLeads = useCallback(async (botId: string) => {
+    if (!botId) return;
+    setLoadingLeads(true);
+    try {
+      const res = await fetch(`/api/bots/${botId}/leads`);
+      const data = await res.json();
+      if (responseOk(data) && Array.isArray(data.leads)) {
+        setLeads(data.leads);
+      }
+    } catch (err) {
+      console.error("Error fetching leads:", err);
+    } finally {
+      setLoadingLeads(false);
+    }
+  }, []);
+
+  const handleToggleLeadStatus = async (leadId: string, currentStatus: 'pending' | 'resolved') => {
+    if (!currentBotId) return;
+    const newStatus = currentStatus === 'pending' ? 'resolved' : 'pending';
+
+    // Optimistic update
+    setLeads((prev) =>
+      prev.map((l) => (l.id === leadId ? { ...l, status: newStatus } : l))
+    );
+
+    try {
+      const res = await fetch(`/api/bots/${currentBotId}/leads`, {
+        method: "PATCH",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ leadId, status: newStatus }),
+      });
+      const data = await res.json();
+      if (!res.ok || data.error) {
+        // Revert optimistic update
+        setLeads((prev) =>
+          prev.map((l) => (l.id === leadId ? { ...l, status: currentStatus } : l))
+        );
+        alert(data.error || "Failed to update lead status");
+      }
+    } catch (err) {
+      // Revert optimistic update
+      setLeads((prev) =>
+        prev.map((l) => (l.id === leadId ? { ...l, status: currentStatus } : l))
+      );
+      console.error("Failed to toggle lead status:", err);
+    }
+  };
+
   // Trigger loads when active bot changes
   useEffect(() => {
     if (currentBotId) {
       loadBotDetails(currentBotId);
       loadAnalytics(currentBotId);
       loadLogs(currentBotId);
+      loadLeads(currentBotId);
     }
-  }, [currentBotId, loadBotDetails, loadAnalytics, loadLogs]);
+  }, [currentBotId, loadBotDetails, loadAnalytics, loadLogs, loadLeads]);
 
   // ── Handlers ─────────────────────────────────────────────────────────────
 
@@ -581,6 +650,45 @@ export default function Dashboard() {
     }
   };
 
+  // Scrape Website Handler
+  const handleScrapeWebsite = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!currentBotId) return;
+    const targetUrl = scrapeUrl.trim() || currentBot?.website_url || "";
+    if (!targetUrl) return;
+
+    setScraping(true);
+    setScrapeMessage(null);
+
+    try {
+      const res = await fetch("/api/scrape", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ website_url: targetUrl, bot_id: currentBotId }),
+      });
+      const data = await res.json();
+
+      if (!res.ok || data.error) {
+        setScrapeMessage({ type: "error", text: data.error || "Scrape failed. Check the URL and try again." });
+      } else {
+        setScrapeMessage({
+          type: "success",
+          text: `✓ Indexed ${data.pages_crawled ?? 1} page${(data.pages_crawled ?? 1) !== 1 ? "s" : ""} · ${data.chunks_saved ?? "—"} chunks saved (${((data.total_chars ?? 0) / 1000).toFixed(1)}k chars)`,
+        });
+        // Refresh bot to reflect new website_url if it changed
+        if (scrapeUrl.trim()) {
+          await loadBotDetails(currentBotId);
+        }
+        setScrapeUrl("");
+      }
+    } catch (err: unknown) {
+      const msg = err instanceof Error ? err.message : "Scrape error";
+      setScrapeMessage({ type: "error", text: msg });
+    } finally {
+      setScraping(false);
+    }
+  };
+
   // Filter sessions in Interaction Logs
   const filteredSessions = chatSessions.filter((s) => {
     if (!logSearchQuery.trim()) return true;
@@ -599,6 +707,7 @@ export default function Dashboard() {
     { id: "factory" as Tab, name: "Assistant Factory", icon: Bot },
     { id: "design" as Tab, name: "Design Assistant", icon: Palette },
     { id: "logs" as Tab, name: "Interaction Logs", icon: MessageSquare },
+    { id: "leads" as Tab, name: "Human Handoffs / Leads", icon: ShieldAlert },
     { id: "settings" as Tab, name: "Deployment Settings", icon: Settings },
     { id: "account" as Tab, name: "Account Settings", icon: User },
   ];
@@ -1640,6 +1749,118 @@ export default function Dashboard() {
             </div>
           )}
 
+          {/* ================================================================= */}
+          {/* MODULE 5: HUMAN HANDOFFS / LEADS TAB                             */}
+          {/* ================================================================= */}
+          {activeTab === "leads" && (
+            <div className="p-6 md:p-8 max-w-7xl mx-auto space-y-8">
+              <header className="flex flex-col md:flex-row md:items-center justify-between gap-4">
+                <div>
+                  <h1 className="text-2xl font-bold text-gray-900 dark:text-white flex items-center gap-3">
+                    Human Handoffs / Leads
+                  </h1>
+                  <p className="text-gray-500 dark:text-gray-400 mt-1 text-sm">
+                    Review and manage contact leads and priority human handoff requests.
+                  </p>
+                </div>
+                <button
+                  onClick={() => currentBotId && loadLeads(currentBotId)}
+                  className="inline-flex items-center px-4 py-2 rounded-xl text-sm font-medium border border-gray-200 dark:border-gray-700 bg-white dark:bg-[#111] hover:bg-gray-50 dark:hover:bg-gray-800 transition-colors shadow-sm cursor-pointer"
+                >
+                  <RefreshCw className={`w-4 h-4 mr-2 ${loadingLeads ? "animate-spin text-indigo-500" : "text-gray-400"}`} />
+                  Refresh Leads
+                </button>
+              </header>
+
+              <div className="bg-white dark:bg-[#111] rounded-2xl border border-gray-100 dark:border-gray-800/80 shadow-sm overflow-hidden">
+                <div className="p-5 border-b border-gray-100 dark:border-gray-800/80 flex items-center justify-between">
+                  <h2 className="text-lg font-semibold text-gray-900 dark:text-white flex items-center gap-2">
+                    <ShieldAlert className="w-5 h-5 text-indigo-500" />
+                    Captured Leads &amp; Handoff Requests ({leads.length})
+                  </h2>
+                </div>
+
+                {loadingLeads ? (
+                  <div className="p-12 text-center text-sm text-gray-500">
+                    <div className="w-8 h-8 border-2 border-indigo-500 border-t-transparent rounded-full animate-spin mx-auto mb-4" />
+                    Loading leads data...
+                  </div>
+                ) : leads.length === 0 ? (
+                  <div className="p-12 text-center text-sm text-gray-500">
+                    No leads or human handoff requests captured yet.
+                  </div>
+                ) : (
+                  <div className="overflow-x-auto">
+                    <table className="w-full text-left text-sm">
+                      <thead className="bg-gray-50 dark:bg-gray-900/60 text-xs font-semibold text-gray-400 uppercase tracking-wider border-b border-gray-100 dark:border-gray-800">
+                        <tr>
+                          <th className="py-3.5 px-6">Date/Time</th>
+                          <th className="py-3.5 px-6">Customer Email</th>
+                          <th className="py-3.5 px-6">Name</th>
+                          <th className="py-3.5 px-6">User Query</th>
+                          <th className="py-3.5 px-6">Status</th>
+                          <th className="py-3.5 px-6 text-right">Actions</th>
+                        </tr>
+                      </thead>
+                      <tbody className="divide-y divide-gray-100 dark:divide-gray-800/60">
+                        {leads.map((lead) => {
+                          const formattedDate = new Date(lead.created_at).toLocaleString();
+                          const isResolved = lead.status === 'resolved';
+
+                          return (
+                            <tr key={lead.id} className="hover:bg-gray-50/50 dark:hover:bg-gray-900/30 transition-colors">
+                              <td className="py-4 px-6 text-gray-500 dark:text-gray-400 font-mono text-xs whitespace-nowrap">
+                                {formattedDate}
+                              </td>
+                              <td className="py-4 px-6 font-semibold text-gray-900 dark:text-white">
+                                {lead.email || (
+                                  <span className="text-gray-400 font-normal italic">No email provided</span>
+                                )}
+                              </td>
+                              <td className="py-4 px-6 text-gray-700 dark:text-gray-300">
+                                {lead.name || (
+                                  <span className="text-gray-400 italic">No name provided</span>
+                                )}
+                              </td>
+                              <td className="py-4 px-6 text-gray-600 dark:text-gray-300 max-w-xs truncate" title={lead.user_query || ""}>
+                                {lead.user_query || (
+                                  <span className="text-gray-400 italic">No query provided</span>
+                                )}
+                              </td>
+                              <td className="py-4 px-6">
+                                {isResolved ? (
+                                  <span className="inline-flex items-center px-2.5 py-1 rounded-full text-xs font-semibold bg-emerald-500/10 text-emerald-500 border border-emerald-500/20">
+                                    Resolved
+                                  </span>
+                                ) : (
+                                  <span className="inline-flex items-center px-2.5 py-1 rounded-full text-xs font-semibold bg-amber-500/10 text-amber-500 border border-amber-500/20">
+                                    Pending
+                                  </span>
+                                )}
+                              </td>
+                              <td className="py-4 px-6 text-right">
+                                <button
+                                  onClick={() => handleToggleLeadStatus(lead.id, lead.status)}
+                                  className={`inline-flex items-center px-3.5 py-1.5 rounded-xl text-xs font-semibold transition-colors cursor-pointer border ${
+                                    isResolved
+                                      ? "border-gray-200 dark:border-gray-700 bg-white dark:bg-[#111] text-gray-700 dark:text-gray-300 hover:bg-gray-50 dark:hover:bg-gray-800"
+                                      : "border-emerald-500/20 bg-emerald-500/10 text-emerald-600 dark:text-emerald-400 hover:bg-emerald-500/20"
+                                  }`}
+                                >
+                                  {isResolved ? "Mark Pending" : "Mark Resolved"}
+                                </button>
+                              </td>
+                            </tr>
+                          );
+                        })}
+                      </tbody>
+                    </table>
+                  </div>
+                )}
+              </div>
+            </div>
+          )}
+
           {/* Settings & Account Tabs */}
           {activeTab === "settings" && (
             <div className="p-6 md:p-8 max-w-4xl mx-auto space-y-8">
@@ -1661,31 +1882,18 @@ export default function Dashboard() {
                   </div>
                 )}
 
-                {/* Assistant Name & Target URL */}
-                <div className="grid grid-cols-1 md:grid-cols-2 gap-6">
-                  <div>
-                    <label className="block text-sm font-semibold text-gray-700 dark:text-gray-300 mb-2">
-                      Assistant Name
-                    </label>
-                    <input
-                      type="text"
-                      required
-                      value={factoryForm.name}
-                      onChange={(e) => setFactoryForm({ ...factoryForm, name: e.target.value })}
-                      className="w-full px-4 py-2.5 rounded-xl border border-gray-200 dark:border-gray-700 bg-gray-50 dark:bg-gray-900 text-gray-900 dark:text-white text-sm focus:ring-2 focus:ring-indigo-500 focus:outline-none"
-                    />
-                  </div>
-                  <div>
-                    <label className="block text-sm font-semibold text-gray-700 dark:text-gray-300 mb-2">
-                      Target Website Knowledge Source
-                    </label>
-                    <input
-                      type="text"
-                      disabled
-                      value={currentBot?.website_url || ""}
-                      className="w-full px-4 py-2.5 rounded-xl border border-gray-200 dark:border-gray-700 bg-gray-100 dark:bg-gray-800/50 text-gray-500 text-sm cursor-not-allowed"
-                    />
-                  </div>
+                {/* Assistant Name */}
+                <div>
+                  <label className="block text-sm font-semibold text-gray-700 dark:text-gray-300 mb-2">
+                    Assistant Name
+                  </label>
+                  <input
+                    type="text"
+                    required
+                    value={factoryForm.name}
+                    onChange={(e) => setFactoryForm({ ...factoryForm, name: e.target.value })}
+                    className="w-full px-4 py-2.5 rounded-xl border border-gray-200 dark:border-gray-700 bg-gray-50 dark:bg-gray-900 text-gray-900 dark:text-white text-sm focus:ring-2 focus:ring-indigo-500 focus:outline-none"
+                  />
                 </div>
 
                 {/* Custom System Prompt */}
@@ -1767,6 +1975,98 @@ export default function Dashboard() {
                 </div>
               </form>
 
+              {/* ── Web Scraper Card ─────────────────────────────── */}
+              <div className="bg-white dark:bg-[#111] rounded-2xl border border-gray-100 dark:border-gray-800/80 shadow-sm p-6 space-y-4">
+                <div className="flex items-start justify-between gap-4">
+                  <div>
+                    <h2 className="text-lg font-semibold text-gray-900 dark:text-white flex items-center gap-2">
+                      <Link2 className="w-5 h-5 text-indigo-500" />
+                      Website Knowledge Source
+                    </h2>
+                    <p className="text-sm text-gray-500 dark:text-gray-400 mt-1">
+                      Enter a URL to crawl — B.bot will scrape up to 10 subpages and index them as searchable chunks for your assistant.
+                    </p>
+                  </div>
+                  {currentBot?.website_url && (
+                    <span className="flex-shrink-0 text-[11px] font-semibold text-emerald-500 bg-emerald-500/10 border border-emerald-500/20 px-2.5 py-1 rounded-full whitespace-nowrap">
+                      ● Synced
+                    </span>
+                  )}
+                </div>
+
+                {/* Current synced URL pill */}
+                {currentBot?.website_url && (
+                  <div className="flex items-center gap-2 px-3 py-2 rounded-xl bg-gray-50 dark:bg-gray-900/60 border border-gray-200 dark:border-gray-700 text-xs font-mono text-gray-500 dark:text-gray-400">
+                    <Link2 className="w-3.5 h-3.5 text-indigo-400 flex-shrink-0" />
+                    <span className="truncate">{currentBot.website_url}</span>
+                    <span className="ml-auto flex-shrink-0 text-[10px] text-gray-400">currently indexed</span>
+                  </div>
+                )}
+
+                {/* Scrape result toast */}
+                {scrapeMessage && (
+                  <div className={`p-3.5 rounded-xl text-sm font-medium flex items-start gap-2.5 ${
+                    scrapeMessage.type === "success"
+                      ? "bg-emerald-500/10 border border-emerald-500/30 text-emerald-400"
+                      : "bg-rose-500/10 border border-rose-500/30 text-rose-400"
+                  }`}>
+                    {scrapeMessage.type === "success" ? (
+                      <CheckCircle2 className="w-4 h-4 mt-0.5 flex-shrink-0" />
+                    ) : (
+                      <AlertTriangle className="w-4 h-4 mt-0.5 flex-shrink-0" />
+                    )}
+                    {scrapeMessage.text}
+                  </div>
+                )}
+
+                <form onSubmit={handleScrapeWebsite} className="flex flex-col sm:flex-row gap-3 items-end">
+                  <div className="flex-1 w-full">
+                    <label className="block text-sm font-semibold text-gray-700 dark:text-gray-300 mb-2">
+                      Website URL to Crawl
+                    </label>
+                    <div className="relative">
+                      <Link2 className="absolute left-3.5 top-1/2 -translate-y-1/2 w-4 h-4 text-gray-400 pointer-events-none" />
+                      <input
+                        id="scrape-url-input"
+                        type="url"
+                        value={scrapeUrl}
+                        onChange={(e) => setScrapeUrl(e.target.value)}
+                        placeholder={currentBot?.website_url || "https://yourwebsite.com"}
+                        disabled={scraping}
+                        className="w-full pl-10 pr-4 py-2.5 rounded-xl border border-gray-200 dark:border-gray-700 bg-gray-50 dark:bg-gray-900 text-gray-900 dark:text-white text-sm focus:ring-2 focus:ring-indigo-500 focus:outline-none disabled:opacity-60 transition"
+                      />
+                    </div>
+                  </div>
+                  <button
+                    type="submit"
+                    id="scrape-submit-btn"
+                    disabled={scraping || (!scrapeUrl.trim() && !currentBot?.website_url)}
+                    className="inline-flex items-center justify-center gap-2 px-5 py-2.5 h-[42px] rounded-xl font-semibold text-sm text-white bg-indigo-600 hover:bg-indigo-700 active:scale-95 transition-all shadow-sm shadow-indigo-500/20 disabled:opacity-50 disabled:cursor-not-allowed cursor-pointer w-full sm:w-auto flex-shrink-0"
+                  >
+                    {scraping ? (
+                      <>
+                        <RefreshCw className="w-4 h-4 animate-spin" />
+                        Crawling subpages…
+                      </>
+                    ) : (
+                      <>
+                        <Database className="w-4 h-4" />
+                        Start Crawling
+                      </>
+                    )}
+                  </button>
+                </form>
+
+                {/* Crawl progress indicator */}
+                {scraping && (
+                  <div className="flex items-center gap-3 px-4 py-3 rounded-xl bg-indigo-500/5 border border-indigo-500/20 text-indigo-400 text-xs font-medium animate-pulse">
+                    <RefreshCw className="w-3.5 h-3.5 animate-spin flex-shrink-0" />
+                    Fetching pages, stripping noise, and chunking content — this may take 15–30 seconds…
+                  </div>
+                )}
+              </div>
+
+              {/* ── Knowledge & Training Card ─────────────────────── */}
               <div className="bg-white dark:bg-[#111] rounded-2xl border border-gray-100 dark:border-gray-800/80 shadow-sm p-6 space-y-4">
                 <h2 className="text-lg font-semibold text-gray-900 dark:text-white mb-2">Knowledge & Training</h2>
                 <p className="text-sm text-gray-500 dark:text-gray-400 mb-4">

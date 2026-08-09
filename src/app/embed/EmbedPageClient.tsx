@@ -96,6 +96,14 @@ export default function EmbedPageClient({ botId }: { botId: string }) {
   const [inputText, setInputText]   = useState('');
   const [isSending, setIsSending]   = useState(false);
   const [isTyping,  setIsTyping]    = useState(false);
+  const [leadCaptured, setLeadCaptured] = useState<boolean>(() => {
+    if (typeof window === 'undefined') return false;
+    try {
+      return sessionStorage.getItem('bbot_lead_captured') === 'true';
+    } catch {
+      return false;
+    }
+  });
   // Tracks per-message feedback: 'up' | 'down' | 'pending'
   const [messageFeedback, setMessageFeedback] = useState<Record<string, 'up' | 'down' | 'pending'>>({});
 
@@ -153,6 +161,61 @@ export default function EmbedPageClient({ botId }: { botId: string }) {
       return;
     }
 
+    // Intercept lead/handoff creation if not captured yet
+    const emailRegex = /([a-zA-Z0-9._%+-]+@[a-zA-Z0-9.-]+\.[a-zA-Z]{2,})/i;
+    const emailMatch = text.match(emailRegex);
+    const hasEmail = !!emailMatch;
+    const requestsHuman = /human|support|transfer|representative|live|agent|person/i.test(text);
+
+    if (!leadCaptured && (hasEmail || requestsHuman)) {
+      const email = emailMatch ? emailMatch[1] : null;
+      let name = null;
+      const nameMatch = text.match(/(?:name is|i am|call me)\s+([a-zA-Z\s]{2,30})/i);
+      if (nameMatch) {
+        name = nameMatch[1].trim();
+      }
+
+      setIsSending(true);
+      setMessages((p) => [...p, { id: generateId(), sender: 'user', text }]);
+      setInputText('');
+      setIsTyping(true);
+
+      try {
+        await fetch('/api/chat/lead', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            botId: activeBotId,
+            sessionId,
+            email,
+            name,
+            user_query: text,
+          }),
+        });
+
+        setLeadCaptured(true);
+        try {
+          sessionStorage.setItem('bbot_lead_captured', 'true');
+        } catch {}
+
+        setIsTyping(false);
+        setMessages((p) => [
+          ...p,
+          {
+            id: generateId(),
+            sender: 'bot',
+            text: 'Thank you! Our support team has received your query and will reach out shortly.',
+          },
+        ]);
+      } catch (err) {
+        setIsTyping(false);
+        console.error('Failed to save lead:', err);
+      } finally {
+        setIsSending(false);
+      }
+      return;
+    }
+
     abortControllerRef.current?.abort();
     const controller = new AbortController();
     abortControllerRef.current = controller;
@@ -166,7 +229,7 @@ export default function EmbedPageClient({ botId }: { botId: string }) {
       const res  = await fetch('/api/chat', {
         method:  'POST',
         headers: { 'Content-Type': 'application/json' },
-        body:    JSON.stringify({ botId: activeBotId, sessionId, message: text }),
+        body:    JSON.stringify({ botId: activeBotId, sessionId, message: text, leadCaptured }),
         signal:  controller.signal,
       });
       const data = await res.json();
@@ -199,7 +262,7 @@ export default function EmbedPageClient({ botId }: { botId: string }) {
       abortControllerRef.current = null;
       setIsSending(false);
     }
-  }, [inputText, isSending, activeBotId, sessionId]);
+  }, [inputText, isSending, activeBotId, sessionId, leadCaptured]);
 
   // ── Send feedback (👍 / 👎) ───────────────────────────────────────────────
   const sendFeedback = useCallback(async (msg: Message, rating: 'up' | 'down') => {
