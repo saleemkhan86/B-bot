@@ -54,13 +54,27 @@ function chunkText(text: string, chunkSize = 800, overlap = 150): string[] {
 }
 
 // ── HTML → clean text ─────────────────────────────────────────
-function extractText(html: string): { title: string; text: string } {
+function extractText(html: string, url: string): { title: string; text: string } {
   const $ = cheerio.load(html);
   const title = $('title').first().text().trim() || $('h1').first().text().trim() || '';
   // Strip noise elements
   $('script, style, nav, footer, header, noscript, iframe, form').remove();
   const bodyText = $('body').text() || $.text();
-  const text = bodyText.replace(/\s+/g, ' ').trim();
+  let text = bodyText.replace(/\s+/g, ' ').trim();
+
+  if (text.length < 200) {
+    const fallbackTextArray: string[] = [];
+    $('p, h1, h2, h3, li, span').each((_, el) => {
+      const elText = $(el).text().trim();
+      if (elText) fallbackTextArray.push(elText);
+    });
+    const fallbackText = fallbackTextArray.join(' ').replace(/\s+/g, ' ').trim();
+    if (fallbackText.length > text.length) {
+      text = fallbackText;
+    }
+  }
+
+  console.log(`[SCRAPE] Extracted ${text.length} characters from ${url}`);
   return { title, text };
 }
 
@@ -120,8 +134,9 @@ async function fetchPage(url: string): Promise<string | null> {
   try {
     const res = await fetch(url, {
       headers: {
-        'User-Agent':
-          'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36',
+        'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36',
+        'Accept': 'text/html,application/xhtml+xml,application/xml;q=0.9,image/webp,*/*;q=0.8',
+        'Accept-Language': 'en-US,en;q=0.5'
       },
       signal: AbortSignal.timeout(12000),
     });
@@ -282,7 +297,7 @@ export async function POST(req: Request) {
         continue;
       }
 
-      const { title, text } = extractText(html);
+      const { title, text } = extractText(html, pageUrl);
       if (!text || text.length < 50) {
         console.warn(`[scrape] Skipping thin content page: ${pageUrl}`);
         continue;

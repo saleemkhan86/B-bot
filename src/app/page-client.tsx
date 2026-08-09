@@ -1134,7 +1134,12 @@ export default function Dashboard() {
                     + Create New Bot (Max {isProPlan ? 2 : 1})
                   </button>
                   <button
-                    onClick={() => setShowDeleteModal(true)}
+                    onClick={() => {
+                      if (!currentBot) return;
+                      if (window.confirm(`Are you sure you want to delete "${currentBot.name}"? This action is irreversible.`)) {
+                        setShowDeleteModal(true);
+                      }
+                    }}
                     className="inline-flex items-center px-4 py-2.5 rounded-xl text-sm font-semibold text-rose-600 dark:text-rose-400 bg-rose-500/10 border border-rose-500/20 hover:bg-rose-500/20 transition-colors cursor-pointer"
                   >
                     <Trash2 className="w-4 h-4 mr-2" />
@@ -1222,16 +1227,43 @@ export default function Dashboard() {
                               {b.website_url || "No target website specified"}
                             </td>
                             <td className="py-4 px-6 text-right">
-                              <button
-                                onClick={() => {
-                                  setCurrentBotId(b.id);
-                                  setActiveTab("settings");
-                                }}
-                                className="inline-flex items-center px-4 py-2 rounded-xl text-xs font-bold text-white bg-indigo-600 hover:bg-indigo-700 transition-colors shadow-sm cursor-pointer"
-                              >
-                                <Settings className="w-3.5 h-3.5 mr-1.5" />
-                                Configure
-                              </button>
+                              <div className="flex items-center justify-end gap-2">
+                                <button
+                                  onClick={() => {
+                                    setCurrentBotId(b.id);
+                                    setActiveTab("settings");
+                                  }}
+                                  className="inline-flex items-center px-4 py-2 rounded-xl text-xs font-bold text-white bg-indigo-600 hover:bg-indigo-700 transition-colors shadow-sm cursor-pointer"
+                                >
+                                  <Settings className="w-3.5 h-3.5 mr-1.5" />
+                                  Configure
+                                </button>
+                                <button
+                                  onClick={async () => {
+                                    if (!window.confirm(`Are you sure you want to delete "${b.name}"? This action is irreversible.`)) return;
+                                    try {
+                                      const res = await fetch(`/api/bots/${b.id}`, { method: "DELETE" });
+                                      const data = await res.json();
+                                      if (!res.ok || data.error) {
+                                        alert("Deletion failed: " + (data.error || res.statusText));
+                                      } else {
+                                        const remaining = bots.filter((bot) => bot.id !== b.id);
+                                        setBots(remaining);
+                                        if (currentBotId === b.id) {
+                                          const next = remaining[0] ?? null;
+                                          setCurrentBotId(next?.id ?? "");
+                                          setCurrentBot(next);
+                                        }
+                                      }
+                                    } catch (err) {
+                                      console.error("Failed to delete bot:", err);
+                                    }
+                                  }}
+                                  className="inline-flex items-center px-3 py-2 rounded-xl text-xs font-bold text-rose-500 bg-rose-500/10 border border-rose-500/20 hover:bg-rose-500/20 transition-colors cursor-pointer"
+                                >
+                                  <Trash2 className="w-3.5 h-3.5" />
+                                </button>
+                              </div>
                             </td>
                           </tr>
                         );
