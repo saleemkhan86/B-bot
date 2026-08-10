@@ -7,14 +7,17 @@ export const dynamic = 'force-dynamic';
 // ── Constants ────────────────────────────────────────────────
 const GROQ_API_URL = 'https://api.groq.com/openai/v1/chat/completions';
 
-// Lead-capture instruction injected into every system prompt.
-// Replaces the old keyword-branch handoff logic — the AI itself
-// handles the graceful redirect to name + email collection.
+// Lead-capture instruction: collect Name, Email, and Reason before escalating.
+// Strict mode — the AI must NEVER fabricate answers; it must always escalate
+// unknown questions to a human via this structured collection flow.
 const LEAD_CAPTURE_INSTRUCTION =
-  'If the user asks to talk to a human, requests customer support, or asks a ' +
-  'question you cannot answer from the provided context, do NOT say you are ' +
-  'transferring them. Instead, politely apologise and ask for their Name and ' +
-  'Email address so a human team member can follow up with them shortly.';
+  'If the user asks to speak to a human, asks a question you CANNOT answer from ' +
+  'the provided context, or requests customer support, do NOT fabricate an answer. ' +
+  'Instead respond EXACTLY: ' +
+  '"I don\u2019t have that specific information in my knowledge base right now. ' +
+  'Would you like me to connect you with a human support agent?" ' +
+  'Then politely collect their Full Name, Email Address, and a brief description ' +
+  'of their query or issue so a team member can follow up.';
 
 // ── CORS ─────────────────────────────────────────────────────
 const corsHeaders = {
@@ -282,12 +285,16 @@ export async function POST(req: NextRequest) {
 
       // Detect human handoff / contact info requests and record in leads table
       const emailMatch = trimmed.match(/([a-zA-Z0-9._%+-]+@[a-zA-Z0-9.-]+\.[a-zA-Z]{2,})/i);
-      const isHumanRequest = /human|support|transfer|representative|live|agent|person|contact/i.test(trimmed);
+      const isHumanRequest = /human|support|transfer|representative|live\s+agent|agent|person|contact|speak\s+to/i.test(trimmed);
       if (emailMatch || isHumanRequest) {
         const capturedEmail = emailMatch ? emailMatch[1] : null;
+        // Try to extract a name from patterns like "My name is X" / "I am X" / "This is X"
+        const nameMatch = trimmed.match(/(?:my name is|i(?:'?m| am)|this is)\s+([A-Z][a-zA-Z]+(\s+[A-Z][a-zA-Z]+)?)/i);
+        const capturedName = nameMatch ? nameMatch[1].trim() : null;
         try {
           await db.from('leads').insert({
             bot_id,
+            name: capturedName,
             email: capturedEmail,
             user_query: trimmed,
             status: 'pending',
@@ -424,13 +431,15 @@ export async function POST(req: NextRequest) {
     let systemPrompt: string;
     if (ragContext) {
       systemPrompt = [
-        'You are an AI customer support agent for this website. Answer the user using ONLY the provided context snippets below:',
+        'You are a strict factual customer support agent.',
+        'Answer questions ONLY using facts provided in the --- CONTEXT START --- block below.',
+        'DO NOT make up pricing, dollar amounts, features, timelines, or company details not explicitly written in the context.',
+        'DO NOT speculate or fill in gaps. If the exact answer is not present in the context, respond EXACTLY with:',
+        '"I don\u2019t have that specific information in my knowledge base right now. Would you like me to connect you with a human support agent?"',
         '',
         '--- CONTEXT START ---',
         ragContext,
         '--- CONTEXT END ---',
-        '',
-        "If the answer is not in the context, politely state that you don't know and offer to connect the user with a human support agent.",
         '',
         leadCaptured ? '' : LEAD_CAPTURE_INSTRUCTION,
         '',
@@ -441,6 +450,12 @@ export async function POST(req: NextRequest) {
         .trim();
     } else {
       systemPrompt = [
+        'You are a strict factual customer support agent.',
+        'Answer ONLY what you know from your training and the bot instructions below.',
+        'DO NOT fabricate facts, pricing, or company details.',
+        'If you do not have a confident answer, respond EXACTLY with:',
+        '"I don\u2019t have that specific information in my knowledge base right now. Would you like me to connect you with a human support agent?"',
+        '',
         systemPromptBase,
         leadCaptured ? '' : LEAD_CAPTURE_INSTRUCTION,
       ]

@@ -41,12 +41,11 @@ export async function GET(req: NextRequest, { params }: RouteParams) {
       .select('*', { count: 'exact', head: true })
       .eq('bot_id', botId);
 
-    // 3. Priority Handoffs count
+    // 3. Handoff count — query public.leads (real recorded handoff requests)
     const { count: handoffCount, error: handoffErr } = await supabaseAdmin
-      .from('chat_sessions')
+      .from('leads')
       .select('*', { count: 'exact', head: true })
-      .eq('bot_id', botId)
-      .or('priority.eq.true,status.eq.needs_human');
+      .eq('bot_id', botId);
 
     if (convErr || msgErr || handoffErr) {
       console.warn('Analytics query issue:', { convErr, msgErr, handoffErr });
@@ -94,16 +93,17 @@ export async function GET(req: NextRequest, { params }: RouteParams) {
       });
     });
 
+    // Per-day handoffs from public.leads
+    const { data: rawLeads } = await supabaseAdmin
+      .from('leads')
+      .select('created_at')
+      .eq('bot_id', botId);
+
     const handoffsMap: Record<string, number> = {};
-    (rawSessions || []).forEach((sess) => {
-      const isHandoff = sess.priority === true || sess.status === 'needs_human';
-      if (isHandoff) {
-        const dates = new Set<string>();
-        if (sess.created_at) dates.add(new Date(sess.created_at).toISOString().split('T')[0]);
-        if (sess.updated_at) dates.add(new Date(sess.updated_at).toISOString().split('T')[0]);
-        dates.forEach((d) => {
-          handoffsMap[d] = (handoffsMap[d] || 0) + 1;
-        });
+    (rawLeads || []).forEach((lead: { created_at?: string | null }) => {
+      if (lead.created_at) {
+        const d = new Date(lead.created_at).toISOString().split('T')[0];
+        handoffsMap[d] = (handoffsMap[d] || 0) + 1;
       }
     });
 
