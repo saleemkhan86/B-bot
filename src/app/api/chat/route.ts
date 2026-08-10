@@ -280,6 +280,24 @@ export async function POST(req: NextRequest) {
       });
       msgErr = r.error ?? null;
 
+      // Detect human handoff / contact info requests and record in leads table
+      const emailMatch = trimmed.match(/([a-zA-Z0-9._%+-]+@[a-zA-Z0-9.-]+\.[a-zA-Z]{2,})/i);
+      const isHumanRequest = /human|support|transfer|representative|live|agent|person|contact/i.test(trimmed);
+      if (emailMatch || isHumanRequest) {
+        const capturedEmail = emailMatch ? emailMatch[1] : null;
+        try {
+          await db.from('leads').insert({
+            bot_id,
+            email: capturedEmail,
+            user_query: trimmed,
+            status: 'pending',
+            created_at: now,
+          });
+        } catch (leadErr) {
+          console.warn('[chat/route] lead insert error:', leadErr);
+        }
+      }
+
       // Legacy schema fallback ('message' column)
       if (msgErr && (msgErr.message.includes('schema cache') || msgErr.message.includes('column') || msgErr.code === 'PGRST204')) {
         const fb = await db.from('chat_messages').insert({

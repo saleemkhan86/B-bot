@@ -110,7 +110,7 @@
       var img = document.createElement('img');
       img.src = logoUrl;
       img.alt = 'Bot logo';
-      img.style.cssText = 'width: 36px; height: 36px; border-radius: 50%; object-fit: cover;';
+      img.style.cssText = 'width: 100%; height: 100%; border-radius: 50%; object-fit: cover; border: none; box-sizing: border-box;';
       launcher.innerHTML = '';
       launcher.appendChild(img);
     } else if (iconStyle === 'spark') {
