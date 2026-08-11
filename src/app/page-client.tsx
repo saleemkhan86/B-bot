@@ -53,7 +53,7 @@ import {
 import { PLAN_CONFIGS, getPlanConfig, PlanTier } from "@/config/plans";
 
 // Navigation Tabs
-type Tab = "overview" | "factory" | "design" | "logs" | "leads" | "settings" | "account" | "support";
+type Tab = "overview" | "factory" | "design" | "logs" | "leads" | "settings" | "account";
 
 interface BotRecord {
   id: string;
@@ -151,9 +151,16 @@ export default function Dashboard() {
     }
   };
 
-  // Auth & Profile state
+  // Auth & Profile & Subscription state
   const [user, setUser] = useState<SupabaseUser | null>(null);
-  const [userPlan, setUserPlan] = useState<string>("pro");
+  const [userPlan, setUserPlan] = useState<string>("try_it");
+  const [subscriptionInfo, setSubscriptionInfo] = useState<{
+    status: string;
+    current_period_end: string | null;
+  }>({ status: 'active', current_period_end: null });
+  const [billingHistory, setBillingHistory] = useState<any[]>([]);
+  const [loadingSubscription, setLoadingSubscription] = useState(false);
+  const [checkoutLoading, setCheckoutLoading] = useState(false);
   const [loading, setLoading] = useState(true);
   const [fullName, setFullName] = useState("");
   const [dob, setDob] = useState("");
@@ -302,15 +309,28 @@ export default function Dashboard() {
         if (!isMounted) return;
 
         if (responseOk(data)) {
-          const userBots: BotRecord[] = data.bots || [];
-          setBots(userBots);
-          setUserPlan(data.userPlan || "pro");
-
-          if (userBots.length > 0) {
-            const firstBot = userBots[0];
-            setCurrentBotId(firstBot.id);
-            setCurrentBot(firstBot);
+          setBots(data.bots || []);
+          if (data.userPlan) setUserPlan(data.userPlan);
+          if (data.bots && data.bots.length > 0) {
+            setCurrentBotId(data.bots[0].id);
+            setCurrentBot(data.bots[0]);
           }
+        }
+
+        // Fetch subscription & billing history
+        try {
+          const subRes = await fetch('/api/user/subscription');
+          const subData = await subRes.json();
+          if (subRes.ok && subData.subscription) {
+            setUserPlan(subData.subscription.plan || 'try_it');
+            setSubscriptionInfo({
+              status: subData.subscription.status || 'active',
+              current_period_end: subData.subscription.current_period_end || null,
+            });
+            setBillingHistory(subData.billingHistory || []);
+          }
+        } catch (subErr) {
+          console.warn('Error loading subscription info:', subErr);
         }
       } catch (err) {
         console.error("Initialization error:", err);
@@ -712,7 +732,6 @@ export default function Dashboard() {
     { id: "leads" as Tab, name: "Human Handoffs / Leads", icon: ShieldAlert },
     { id: "settings" as Tab, name: "Deployment Settings", icon: Settings },
     { id: "account" as Tab, name: "Account Settings", icon: User },
-    { id: "support" as Tab, name: "Customer Support", icon: Mail },
   ];
 
   if (loading) {
@@ -941,7 +960,7 @@ export default function Dashboard() {
 
                 <div 
                   onClick={() => setActiveTab("logs")}
-                  className="bg-white dark:bg-[#111] p-6 rounded-2xl border border-gray-100 dark:border-gray-800/80 shadow-sm hover:border-indigo-500/50 hover:shadow-md transition-all cursor-pointer group"
+                  className="bg-white dark:bg-[#111] p-6 rounded-2xl border border-gray-100 dark:border-gray-800/80 shadow-sm hover:border-purple-500/50 hover:shadow-md transition-all cursor-pointer group"
                 >
                   <div className="flex items-center justify-between mb-4">
                     <div className="w-12 h-12 rounded-xl bg-purple-500/10 flex items-center justify-center group-hover:bg-purple-500/20 transition-colors">
@@ -1145,10 +1164,8 @@ export default function Dashboard() {
 
             </div>
           )}
+          
           {/* MODULE 2: ASSISTANT CONFIGURATION TAB (Factory Settings)         */}
-          {/* ================================================================= */}
-          {/* MODULE 2: ASSISTANT CONFIGURATION TAB (Factory Settings)         */}
-          {/* ================================================================= */}
           {activeTab === "factory" && (
             <div className="p-6 md:p-8 max-w-6xl mx-auto space-y-8">
               <header className="flex flex-col md:flex-row md:items-center justify-between gap-4">
@@ -2206,84 +2223,6 @@ export default function Dashboard() {
                   </code>
                 </div>
               </div>
-            </div>
-          )}
-
-          {activeTab === "support" && (
-            <div className="p-6 md:p-8 max-w-3xl mx-auto space-y-8">
-              <header>
-                <div className="flex items-center gap-3">
-                  <h1 className="text-2xl font-bold text-gray-900 dark:text-white">Customer Support & Help</h1>
-                  <span className="text-xs font-semibold px-2.5 py-1 rounded-full uppercase bg-indigo-500/10 text-indigo-500 border border-indigo-500/20">
-                    {activePlanConfig.supportTier.replace('_', ' ')} Support
-                  </span>
-                </div>
-                <p className="text-gray-500 dark:text-gray-400 mt-1 text-sm">Access support resources mapped to your active plan tier.</p>
-              </header>
-
-              {activePlanConfig.supportTier === 'standard' && (
-                <div className="bg-white dark:bg-[#111] p-6 rounded-2xl border border-gray-100 dark:border-gray-800 shadow-sm space-y-4">
-                  <h2 className="text-lg font-semibold text-gray-900 dark:text-white">Standard Ticket Support</h2>
-                  <p className="text-xs text-gray-400">Submit a support ticket and our team will respond within 24-48 business hours.</p>
-                  <form onSubmit={(e) => { e.preventDefault(); alert("Support ticket submitted!"); }} className="space-y-4 pt-2">
-                    <div>
-                      <label className="block text-xs font-semibold text-gray-300 mb-1">Subject</label>
-                      <input type="text" required placeholder="Describe your issue" className="w-full px-3 py-2 rounded-xl border border-gray-700 bg-gray-900 text-white text-xs" />
-                    </div>
-                    <div>
-                      <label className="block text-xs font-semibold text-gray-300 mb-1">Details</label>
-                      <textarea rows={4} required placeholder="Provide step-by-step details..." className="w-full px-3 py-2 rounded-xl border border-gray-700 bg-gray-900 text-white text-xs" />
-                    </div>
-                    <button type="submit" className="px-4 py-2 bg-indigo-600 text-white rounded-xl text-xs font-semibold cursor-pointer">Submit Ticket</button>
-                  </form>
-                </div>
-              )}
-
-              {activePlanConfig.supportTier === 'developer' && (
-                <div className="bg-white dark:bg-[#111] p-6 rounded-2xl border border-gray-100 dark:border-gray-800 shadow-sm space-y-6">
-                  <div>
-                    <h2 className="text-lg font-semibold text-gray-900 dark:text-white">Developer Tier Support</h2>
-                    <p className="text-xs text-gray-400 mt-1">Direct developer email channel & community access.</p>
-                  </div>
-                  <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
-                    <div className="p-4 rounded-xl border border-indigo-500/20 bg-indigo-500/5 space-y-2">
-                      <Mail className="w-6 h-6 text-indigo-500" />
-                      <h3 className="text-sm font-bold text-white">Direct Developer Email</h3>
-                      <p className="text-xs text-gray-400 font-mono">dev-support@bbot.ai</p>
-                      <p className="text-[11px] text-gray-500">Priority response within 6 hours</p>
-                    </div>
-                    <div className="p-4 rounded-xl border border-indigo-500/20 bg-indigo-500/5 space-y-2">
-                      <Zap className="w-6 h-6 text-indigo-500" />
-                      <h3 className="text-sm font-bold text-white">Discord Community Link</h3>
-                      <p className="text-xs text-indigo-400 font-mono">discord.gg/bbot-developers</p>
-                      <p className="text-[11px] text-gray-500">Real-time technical assistance</p>
-                    </div>
-                  </div>
-                </div>
-              )}
-
-              {activePlanConfig.supportTier === 'founder_priority' && (
-                <div className="bg-white dark:bg-[#111] p-6 rounded-2xl border border-amber-500/20 shadow-sm space-y-6">
-                  <div className="flex items-center gap-2">
-                    <Sparkles className="w-5 h-5 text-amber-500" />
-                    <h2 className="text-lg font-semibold text-gray-900 dark:text-white">Founder Priority VIP Support</h2>
-                  </div>
-                  <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
-                    <div className="p-5 rounded-xl border border-amber-500/30 bg-amber-500/10 space-y-2">
-                      <span className="text-[10px] font-bold px-2 py-0.5 rounded-full bg-amber-500 text-black">FOUNDER VIP</span>
-                      <h3 className="text-sm font-bold text-white mt-1">Founder Email Badge</h3>
-                      <p className="text-xs text-amber-300 font-mono">founder@bbot.ai</p>
-                      <p className="text-[11px] text-gray-400">Direct response from founders within 1 hour</p>
-                    </div>
-                    <div className="p-5 rounded-xl border border-amber-500/30 bg-amber-500/10 space-y-2">
-                      <span className="text-[10px] font-bold px-2 py-0.5 rounded-full bg-indigo-500 text-white">DEDICATED HANDLE</span>
-                      <h3 className="text-sm font-bold text-white mt-1">Dedicated Discord Handle</h3>
-                      <p className="text-xs text-indigo-300 font-mono">@bbot_founder_vip</p>
-                      <p className="text-[11px] text-gray-400">24/7 dedicated Discord VIP channel</p>
-                    </div>
-                  </div>
-                </div>
-              )}
             </div>
           )}
 

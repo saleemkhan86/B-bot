@@ -233,9 +233,14 @@ export async function POST(req: NextRequest) {
     if (botIdParam === undefined || botIdParam === null || typeof botIdParam !== 'string' || !botIdParam.trim()) {
       return NextResponse.json({ error: "Missing required parameter: botId" }, { status: 400 });
     }
-    const bot_id     = String(botIdParam).trim();
-    const rawMessage = String(body.message ?? body.message_text ?? body.prompt ?? body.text ?? '').trim();
-    const rawSid     = String(body.sessionId ?? body.session_id ?? body.session ?? '').trim();
+    const bot_id = String(botIdParam).trim();
+
+    // Accept messages[] array for multi-turn OR fall back to single prompt/message string
+    const bodyMessages = Array.isArray(body.messages) ? body.messages as { role: string; content: string }[] : null;
+    const rawMessage = bodyMessages
+      ? String((bodyMessages.findLast?.((m) => m.role === 'user') ?? bodyMessages[bodyMessages.length - 1])?.content ?? '').trim()
+      : String(body.message ?? body.message_text ?? body.prompt ?? body.text ?? '').trim();
+    const rawSid = String(body.sessionId ?? body.session_id ?? body.session ?? '').trim();
 
     if (!rawMessage) return NextResponse.json({ error: 'Missing message' }, { status: 400, headers: corsHeaders });
 
@@ -422,18 +427,12 @@ export async function POST(req: NextRequest) {
       );
     }
 
-    // ── 10. Resolve model ─────────────────────────────────────────────────
-    const modelName = (botData?.model_name && !botData.model_name.includes('8192')) 
-      ? botData.model_name 
-      : 'llama-3.1-8b-instant';
-    const activeModel = modelName;
-    console.log(`[chat/route] model resolved: "${botData?.model_name}" → "${activeModel}"`);
+    // ── 10. Resolve model (always llama-3.1-8b-instant for cost/speed) ──────
+    const activeModel = 'llama-3.1-8b-instant';
+    console.log(`[chat/route] model: ${activeModel}`);
 
-    // ── 11. Resolve temperature ────────────────────────────────
-    const rawTemp    = botData.temperature;
-    const activeTemp = typeof rawTemp === 'number' && !isNaN(rawTemp)
-      ? rawTemp
-      : typeof rawTemp === 'string' ? (parseFloat(rawTemp) || 0.7) : 0.7;
+    // ── 11. Resolve temperature (override to 0.2 for factual accuracy) ─────
+    const activeTemp = 0.2;
 
     // ── 12. Resolve system prompt and fallback text ────────────
     const systemPromptBase = botData.system_prompt?.trim() || 'You are a helpful customer support assistant.';
@@ -459,34 +458,49 @@ export async function POST(req: NextRequest) {
     console.log(`[chat/route] context length: ${ragContext.length} chars`);
 
     // ── 14. Build conversation history ────────────────────────
+    // Priority 1: use client-supplied messages[] (last 10, excluding the current user turn).
+    // Priority 2: fetch from DB (last 10 turns by session_id).
     let history: { role: string; content: string }[] = [];
-    try {
-      const { data: rows, error: histErr } = await db
-        .from('chat_messages')
-        .select('sender, message_text')
-        .eq('session_id', sessionId)
-        .order('created_at', { ascending: false })
-        .limit(11);
 
-      if (histErr) {
-        console.warn('[chat/route] history fetch error (ignoring):', histErr.message);
-      } else {
-        let r = rows ?? [];
-        // Drop the message we just inserted so it doesn't appear twice
-        if (r.length > 0 && r[0].sender === 'user' && r[0].message_text === trimmed) {
-          r = r.slice(1);
+    if (bodyMessages && bodyMessages.length > 1) {
+      // Slice to last 10, exclude the final message (current user turn — added separately in groqMessages)
+      history = bodyMessages
+        .slice(-11, -1)           // up to 10 prior turns
+        .filter((m) => m.role === 'user' || m.role === 'assistant')
+        .map((m) => ({ role: m.role, content: String(m.content ?? '').trim() }))
+        .filter((m) => m.content.length > 0);
+      console.log(`[chat/route] using client-supplied history: ${history.length} turns`);
+    } else {
+      // Fallback: reconstruct from DB
+      try {
+        const { data: rows, error: histErr } = await db
+          .from('chat_messages')
+          .select('sender, message_text')
+          .eq('session_id', sessionId)
+          .order('created_at', { ascending: false })
+          .limit(11);
+
+        if (histErr) {
+          console.warn('[chat/route] history fetch error (ignoring):', histErr.message);
+        } else {
+          let r = rows ?? [];
+          // Drop the message we just inserted so it doesn't appear twice
+          if (r.length > 0 && r[0].sender === 'user' && r[0].message_text === trimmed) {
+            r = r.slice(1);
+          }
+          history = r
+            .slice(0, 10)
+            .reverse()
+            .map((m: { sender: string; message_text: string | null }) => ({
+              role:    m.sender === 'bot' ? 'assistant' : 'user',
+              content: (m.message_text ?? '').trim(),
+            }))
+            .filter((m) => m.content.length > 0);
+          console.log(`[chat/route] using DB history: ${history.length} turns`);
         }
-        history = r
-          .slice(0, 10)
-          .reverse()
-          .map((m: { sender: string; message_text: string | null }) => ({
-            role:    m.sender === 'bot' ? 'assistant' : 'user',
-            content: (m.message_text ?? '').trim(),
-          }))
-          .filter((m) => m.content.length > 0);
+      } catch (e) {
+        console.warn('[chat/route] history exception (ignoring):', e);
       }
-    } catch (e) {
-      console.warn('[chat/route] history exception (ignoring):', e);
     }
 
     // ── 15. Build system prompt (SiteGPT-style) ───────────────

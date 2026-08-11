@@ -93,6 +93,8 @@ export default function EmbedPageClient({ botId }: { botId: string }) {
   const [messages, setMessages] = useState<Message[]>([
     { id: 'init', sender: 'bot', text: 'Hello! How can I help you today?' },
   ]);
+  // Parallel array of {role, content} kept in sync — sent to /api/chat for multi-turn memory
+  const [conversationHistory, setConversationHistory] = useState<{ role: 'user' | 'assistant'; content: string }[]>([]);
   const [inputText, setInputText]   = useState('');
   const [isSending, setIsSending]   = useState(false);
   const [isTyping,  setIsTyping]    = useState(false);
@@ -225,11 +227,23 @@ export default function EmbedPageClient({ botId }: { botId: string }) {
     setInputText('');
     setIsTyping(true);
 
+    // Build updated history including the new user message
+    const updatedHistory: { role: 'user' | 'assistant'; content: string }[] = [
+      ...conversationHistory,
+      { role: 'user', content: text },
+    ];
+
     try {
       const res  = await fetch('/api/chat', {
         method:  'POST',
         headers: { 'Content-Type': 'application/json' },
-        body:    JSON.stringify({ botId: activeBotId, sessionId, message: text, leadCaptured }),
+        body:    JSON.stringify({
+          botId: activeBotId,
+          sessionId,
+          message: text,        // scalar fallback for older servers
+          messages: updatedHistory, // full multi-turn history
+          leadCaptured,
+        }),
         signal:  controller.signal,
       });
       const data = await res.json();
@@ -240,6 +254,11 @@ export default function EmbedPageClient({ botId }: { botId: string }) {
           || "I didn't receive a valid response from the server.";
         const botMsgId = generateId();
         setMessages((p) => [...p, { id: botMsgId, dbId: data.messageId, sender: 'bot', text: botText }]);
+        // Append both turns to conversation history so the next request has full context
+        setConversationHistory([
+          ...updatedHistory,
+          { role: 'assistant', content: botText },
+        ]);
       } else if (res.status === 429) {
         setMessages((p) => [...p, {
           id: generateId(), sender: 'bot',
@@ -262,7 +281,7 @@ export default function EmbedPageClient({ botId }: { botId: string }) {
       abortControllerRef.current = null;
       setIsSending(false);
     }
-  }, [inputText, isSending, activeBotId, sessionId, leadCaptured]);
+  }, [inputText, isSending, activeBotId, sessionId, leadCaptured, conversationHistory]);
 
   // ── Send feedback (👍 / 👎) ───────────────────────────────────────────────
   const sendFeedback = useCallback(async (msg: Message, rating: 'up' | 'down') => {
