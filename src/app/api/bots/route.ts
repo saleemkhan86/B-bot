@@ -1,7 +1,31 @@
 import { NextRequest, NextResponse } from 'next/server';
 import { createClient } from '@/utils/supabase/server';
+import { getPlanConfig } from '@/config/plans';
 
 export const dynamic = 'force-dynamic';
+
+async function getUserPlanTier(supabase: any, userId: string): Promise<string> {
+  // Check subscriptions table first
+  const { data: subData } = await supabase
+    .from('subscriptions')
+    .select('plan, status')
+    .eq('user_id', userId)
+    .order('created_at', { ascending: false })
+    .maybeSingle();
+
+  if (subData && (subData.status === 'active' || subData.status === 'trialing')) {
+    return subData.plan || 'try_it';
+  }
+
+  // Fallback to users table plan
+  const { data: userData } = await supabase
+    .from('users')
+    .select('plan')
+    .eq('id', userId)
+    .maybeSingle();
+
+  return userData?.plan || 'try_it';
+}
 
 // GET /api/bots - Get all bots owned by logged-in user + user plan info
 export async function GET() {
@@ -13,14 +37,7 @@ export async function GET() {
       return NextResponse.json({ error: 'Unauthorized' }, { status: 401 });
     }
 
-    // Ensure user record exists
-    const { data: userData } = await supabase
-      .from('users')
-      .select('plan')
-      .eq('id', user.id)
-      .maybeSingle();
-
-    const plan = userData?.plan || 'pro';
+    const planTier = await getUserPlanTier(supabase, user.id);
 
     const { data: bots, error: botsError } = await supabase
       .from('bots')
@@ -32,14 +49,14 @@ export async function GET() {
       return NextResponse.json({ error: botsError.message }, { status: 500 });
     }
 
-    return NextResponse.json({ bots: bots || [], userPlan: plan });
+    return NextResponse.json({ bots: bots || [], userPlan: planTier });
   } catch (err: unknown) {
     const msg = err instanceof Error ? err.message : 'Failed to fetch bots';
     return NextResponse.json({ error: msg }, { status: 500 });
   }
 }
 
-// POST /api/bots - Create a new bot (guarded by subscription plan limit: Pro allows up to 2 bots)
+// POST /api/bots - Create a new bot (guarded by subscription plan limit)
 export async function POST(req: NextRequest) {
   try {
     const supabase = await createClient();
@@ -55,14 +72,8 @@ export async function POST(req: NextRequest) {
       return NextResponse.json({ error: 'Website URL is required' }, { status: 400 });
     }
 
-    // Ensure user record exists
-    const { data: userData } = await supabase
-      .from('users')
-      .select('plan')
-      .eq('id', user.id)
-      .maybeSingle();
-
-    const plan = userData?.plan || 'pro';
+    const planTier = await getUserPlanTier(supabase, user.id);
+    const planConfig = getPlanConfig(planTier);
 
     // Fetch existing bots count for user
     const { data: existingBots, error: countErr } = await supabase
@@ -75,14 +86,10 @@ export async function POST(req: NextRequest) {
     }
 
     const botCount = existingBots ? existingBots.length : 0;
-    // Guard check: Pro plan allows up to 2 bots, free plan allows 1
-    const maxBotsAllowed = plan === 'pro' ? 2 : 1;
 
-    if (botCount >= maxBotsAllowed) {
+    if (botCount >= planConfig.maxBots) {
       return NextResponse.json(
-        { 
-          error: `Bot limit reached! Your ${plan} plan allows up to ${maxBotsAllowed} active bots. Please delete an existing bot to create a new one.` 
-        }, 
+        { error: 'Bot limit reached for your plan.' },
         { status: 403 }
       );
     }

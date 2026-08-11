@@ -1,6 +1,7 @@
 import { NextResponse, NextRequest } from 'next/server';
 import { createClient as createSupabaseClient } from '@supabase/supabase-js';
 import { createClient } from '@/utils/supabase/server';
+import { getPlanConfig } from '@/config/plans';
 
 export const dynamic = 'force-dynamic';
 
@@ -260,6 +261,70 @@ export async function POST(req: NextRequest) {
       const msg = e instanceof Error ? e.message : String(e);
       console.error('[chat/route] DB client init failed:', msg);
       return NextResponse.json({ error: msg }, { status: 500, headers: corsHeaders });
+    }
+
+    // ── 5b. Monthly Message Quota Check ───────────────────────
+    try {
+      const { data: botOwner } = await db
+        .from('bots')
+        .select('user_id')
+        .eq('id', bot_id)
+        .maybeSingle();
+
+      if (botOwner?.user_id) {
+        const userId = botOwner.user_id;
+
+        // Fetch user plan tier
+        let planTier = 'try_it';
+        const { data: subData } = await db
+          .from('subscriptions')
+          .select('plan, status')
+          .eq('user_id', userId)
+          .order('created_at', { ascending: false })
+          .maybeSingle();
+
+        if (subData && (subData.status === 'active' || subData.status === 'trialing')) {
+          planTier = subData.plan || 'try_it';
+        } else {
+          const { data: userData } = await db
+            .from('users')
+            .select('plan')
+            .eq('id', userId)
+            .maybeSingle();
+          planTier = userData?.plan || 'try_it';
+        }
+
+        const planConfig = getPlanConfig(planTier);
+
+        // Fetch owner bot IDs
+        const { data: ownerBots } = await db
+          .from('bots')
+          .select('id')
+          .eq('user_id', userId);
+
+        const ownerBotIds = (ownerBots || []).map((b: { id: string }) => b.id);
+
+        if (ownerBotIds.length > 0) {
+          const firstDayOfMonth = new Date();
+          firstDayOfMonth.setUTCDate(1);
+          firstDayOfMonth.setUTCHours(0, 0, 0, 0);
+
+          const { count: monthlyMessagesCount } = await db
+            .from('chat_messages')
+            .select('*', { count: 'exact', head: true })
+            .in('bot_id', ownerBotIds)
+            .gte('created_at', firstDayOfMonth.toISOString());
+
+          if ((monthlyMessagesCount || 0) >= planConfig.maxMessages) {
+            return NextResponse.json(
+              { error: 'Monthly message quota reached.' },
+              { status: 429, headers: corsHeaders }
+            );
+          }
+        }
+      }
+    } catch (quotaErr) {
+      console.warn('[chat/route] quota check failed (continuing):', quotaErr);
     }
 
     // ── 6. Upsert chat session ─────────────────────────────────

@@ -50,8 +50,10 @@ import {
   Upload,
 } from "lucide-react";
 
+import { PLAN_CONFIGS, getPlanConfig, PlanTier } from "@/config/plans";
+
 // Navigation Tabs
-type Tab = "overview" | "factory" | "design" | "logs" | "leads" | "settings" | "account";
+type Tab = "overview" | "factory" | "design" | "logs" | "leads" | "settings" | "account" | "support";
 
 interface BotRecord {
   id: string;
@@ -710,6 +712,7 @@ export default function Dashboard() {
     { id: "leads" as Tab, name: "Human Handoffs / Leads", icon: ShieldAlert },
     { id: "settings" as Tab, name: "Deployment Settings", icon: Settings },
     { id: "account" as Tab, name: "Account Settings", icon: User },
+    { id: "support" as Tab, name: "Customer Support", icon: Mail },
   ];
 
   if (loading) {
@@ -723,7 +726,10 @@ export default function Dashboard() {
     );
   }
 
-  const isProPlan = userPlan === "pro";
+  const activePlanConfig = getPlanConfig(userPlan);
+  const isApexPlan = userPlan?.toLowerCase() === "apex";
+  const isStarterPlan = userPlan?.toLowerCase() === "starter" || userPlan?.toLowerCase() === "pro";
+  const isMaxBotsReached = bots.length >= activePlanConfig.maxBots;
 
   return (
     <div className="flex h-screen overflow-hidden bg-gray-50 dark:bg-[#0a0a0a] text-gray-900 dark:text-gray-100">
@@ -738,7 +744,7 @@ export default function Dashboard() {
             <div>
               <span className="text-lg font-bold text-gray-900 dark:text-white leading-none block">B.bot</span>
               <span className="text-[10px] uppercase tracking-wider font-semibold text-indigo-600 dark:text-indigo-400">
-                {isProPlan ? "PRO PLAN" : "FREE PLAN"}
+                {userPlan ? `${userPlan.toUpperCase()} PLAN` : "TRY IT PLAN"}
               </span>
             </div>
           </div>
@@ -764,8 +770,8 @@ export default function Dashboard() {
                   {b.name || `Assistant ${b.id.slice(0, 6)}`}
                 </option>
               ))}
-              <option value="NEW_BOT" className="text-indigo-600 font-semibold">
-                + Create New Bot (Max {isProPlan ? 2 : 1})
+              <option value="NEW_BOT" className="text-indigo-600 font-semibold" disabled={isMaxBotsReached}>
+                {isMaxBotsReached ? `Limit Reached (${bots.length}/${activePlanConfig.maxBots})` : `+ Create New Bot (Max ${activePlanConfig.maxBots})`}
               </option>
             </select>
             <ChevronDown className="w-4 h-4 text-gray-400 absolute right-3 top-3 pointer-events-none" />
@@ -978,10 +984,37 @@ export default function Dashboard() {
                     <div className="w-12 h-12 rounded-xl bg-emerald-500/10 flex items-center justify-center">
                       <TrendingUp className="w-6 h-6 text-emerald-500" />
                     </div>
+                    <span className="text-xs font-semibold text-indigo-500 bg-indigo-500/10 px-2 py-1 rounded-full uppercase">
+                      {userPlan || 'Try It'} Plan
+                    </span>
                   </div>
-                  <h3 className="text-gray-500 dark:text-gray-400 text-xs font-semibold uppercase tracking-wider">Avg Messages / Session</h3>
-                  <div className="mt-2 text-3xl font-bold text-gray-900 dark:text-white">
-                    {analytics.avgMessagesPerSession}
+                  <h3 className="text-gray-500 dark:text-gray-400 text-xs font-semibold uppercase tracking-wider">Plan Limits & Quotas</h3>
+                  <div className="mt-4 space-y-3">
+                    <div>
+                      <div className="flex justify-between text-xs font-semibold mb-1">
+                        <span className="text-gray-600 dark:text-gray-400">Monthly Messages</span>
+                        <span className="text-gray-900 dark:text-white">{analytics.totalMessages} / {activePlanConfig.maxMessages.toLocaleString()}</span>
+                      </div>
+                      <div className="w-full h-2 bg-gray-100 dark:bg-gray-800 rounded-full overflow-hidden">
+                        <div
+                          className="h-full bg-indigo-500 rounded-full transition-all duration-300"
+                          style={{ width: `${Math.min(100, Math.round((analytics.totalMessages / activePlanConfig.maxMessages) * 100))}%` }}
+                        />
+                      </div>
+                    </div>
+
+                    <div>
+                      <div className="flex justify-between text-xs font-semibold mb-1">
+                        <span className="text-gray-600 dark:text-gray-400">Knowledge Pages</span>
+                        <span className="text-gray-900 dark:text-white">Indexed / {activePlanConfig.maxPages.toLocaleString()} max</span>
+                      </div>
+                      <div className="w-full h-2 bg-gray-100 dark:bg-gray-800 rounded-full overflow-hidden">
+                        <div
+                          className="h-full bg-emerald-500 rounded-full transition-all duration-300"
+                          style={{ width: `${Math.min(100, Math.round((bots.length * 10 / activePlanConfig.maxPages) * 100))}%` }}
+                        />
+                      </div>
+                    </div>
                   </div>
                 </div>
               </div>
@@ -1127,11 +1160,12 @@ export default function Dashboard() {
                 </div>
                 <div className="flex items-center gap-3">
                   <button
+                    disabled={isMaxBotsReached}
                     onClick={() => setShowCreateModal(true)}
-                    className="inline-flex items-center px-4 py-2.5 rounded-xl text-sm font-semibold text-white bg-indigo-600 hover:bg-indigo-700 transition-colors shadow-sm cursor-pointer"
+                    className="inline-flex items-center px-4 py-2.5 rounded-xl text-sm font-semibold text-white bg-indigo-600 hover:bg-indigo-700 disabled:bg-gray-500/40 disabled:cursor-not-allowed transition-colors shadow-sm cursor-pointer"
                   >
                     <Plus className="w-4 h-4 mr-2" />
-                    + Create New Bot (Max {isProPlan ? 2 : 1})
+                    {isMaxBotsReached ? `Limit Reached (${bots.length}/${activePlanConfig.maxBots})` : `+ Create New Bot (Max ${activePlanConfig.maxBots})`}
                   </button>
                   <button
                     onClick={() => {
@@ -1153,7 +1187,7 @@ export default function Dashboard() {
                 <div className="p-5 border-b border-gray-100 dark:border-gray-800/80 flex items-center justify-between">
                   <h2 className="text-lg font-semibold text-gray-900 dark:text-white flex items-center gap-2">
                     <Bot className="w-5 h-5 text-indigo-500" />
-                    Your AI Assistants ({bots.length} / {isProPlan ? 2 : 1})
+                    Your AI Assistants ({bots.length} / {activePlanConfig.maxBots})
                   </h2>
                 </div>
 
@@ -1421,16 +1455,23 @@ export default function Dashboard() {
                     )}
                   </div>
 
-                  {/* Pro Plan Remove Branding Toggle */}
-                  <div className="pt-2 border-t border-gray-100 dark:border-gray-800">
+                  {/* Plan Gated Remove Branding Toggle */}
+                  <div className="pt-2 border-t border-gray-100 dark:border-gray-800 relative">
+                    {!activePlanConfig.canRemoveBranding && (
+                      <div className="absolute inset-0 z-10 backdrop-blur-[2px] bg-white/40 dark:bg-black/40 rounded-xl flex items-center justify-center p-3">
+                        <div className="flex items-center gap-2 bg-slate-900/90 text-white px-4 py-2 rounded-xl shadow-xl text-xs font-semibold">
+                          <span>🔒 Upgrade to Apex Plan to Remove Branding</span>
+                        </div>
+                      </div>
+                    )}
                     <div className="flex items-center justify-between">
                       <div>
                         <div className="flex items-center gap-2">
                           <span className="text-sm font-semibold text-gray-900 dark:text-white">Remove &quot;Powered by B.bot&quot; Branding</span>
-                          {isProPlan ? (
-                            <span className="text-[10px] bg-emerald-500/10 text-emerald-500 border border-emerald-500/20 font-bold px-2 py-0.5 rounded-full">PRO UNLOCKED</span>
+                          {activePlanConfig.canRemoveBranding ? (
+                            <span className="text-[10px] bg-emerald-500/10 text-emerald-500 border border-emerald-500/20 font-bold px-2 py-0.5 rounded-full">APEX UNLOCKED</span>
                           ) : (
-                            <span className="text-[10px] bg-amber-500/10 text-amber-500 border border-amber-500/20 font-bold px-2 py-0.5 rounded-full">PRO PLAN ONLY</span>
+                            <span className="text-[10px] bg-amber-500/10 text-amber-500 border border-amber-500/20 font-bold px-2 py-0.5 rounded-full">APEX PLAN ONLY</span>
                           )}
                         </div>
                         <p className="text-xs text-gray-500 dark:text-gray-400 mt-1">
@@ -1440,11 +1481,11 @@ export default function Dashboard() {
 
                       <button
                         type="button"
-                        disabled={!isProPlan}
+                        disabled={!activePlanConfig.canRemoveBranding}
                         onClick={() => setDesignForm({ ...designForm, remove_branding: !designForm.remove_branding })}
                         className={`relative inline-flex h-6 w-11 flex-shrink-0 cursor-pointer rounded-full border-2 border-transparent transition-colors duration-200 ease-in-out focus:outline-none ${
                           designForm.remove_branding ? "bg-indigo-600" : "bg-gray-200 dark:bg-gray-800"
-                        } ${!isProPlan ? "opacity-40 cursor-not-allowed" : ""}`}
+                        } ${!activePlanConfig.canRemoveBranding ? "opacity-40 cursor-not-allowed" : ""}`}
                       >
                         <span className={`pointer-events-none inline-block h-5 w-5 transform rounded-full bg-white shadow ring-0 transition duration-200 ease-in-out ${
                           designForm.remove_branding ? "translate-x-5" : "translate-x-0"
@@ -2168,35 +2209,81 @@ export default function Dashboard() {
             </div>
           )}
 
-          {activeTab === "account" && (
-            <div className="p-6 md:p-8 max-w-xl mx-auto space-y-6">
+          {activeTab === "support" && (
+            <div className="p-6 md:p-8 max-w-3xl mx-auto space-y-8">
               <header>
-                <h1 className="text-2xl font-bold text-gray-900 dark:text-white">Account Settings</h1>
-                <p className="text-gray-500 dark:text-gray-400 mt-1 text-sm">Manage user profile details.</p>
+                <div className="flex items-center gap-3">
+                  <h1 className="text-2xl font-bold text-gray-900 dark:text-white">Customer Support & Help</h1>
+                  <span className="text-xs font-semibold px-2.5 py-1 rounded-full uppercase bg-indigo-500/10 text-indigo-500 border border-indigo-500/20">
+                    {activePlanConfig.supportTier.replace('_', ' ')} Support
+                  </span>
+                </div>
+                <p className="text-gray-500 dark:text-gray-400 mt-1 text-sm">Access support resources mapped to your active plan tier.</p>
               </header>
 
-              <form onSubmit={handleUpdateProfile} className="bg-white dark:bg-[#111] p-6 rounded-2xl border border-gray-100 dark:border-gray-800 shadow-sm space-y-4">
-                {profileMessage && (
-                  <div className={`p-3 rounded-lg text-xs font-medium text-center ${profileMessage.type === 'success' ? 'bg-emerald-500/10 text-emerald-400' : 'bg-rose-500/10 text-rose-400'}`}>
-                    {profileMessage.text}
+              {activePlanConfig.supportTier === 'standard' && (
+                <div className="bg-white dark:bg-[#111] p-6 rounded-2xl border border-gray-100 dark:border-gray-800 shadow-sm space-y-4">
+                  <h2 className="text-lg font-semibold text-gray-900 dark:text-white">Standard Ticket Support</h2>
+                  <p className="text-xs text-gray-400">Submit a support ticket and our team will respond within 24-48 business hours.</p>
+                  <form onSubmit={(e) => { e.preventDefault(); alert("Support ticket submitted!"); }} className="space-y-4 pt-2">
+                    <div>
+                      <label className="block text-xs font-semibold text-gray-300 mb-1">Subject</label>
+                      <input type="text" required placeholder="Describe your issue" className="w-full px-3 py-2 rounded-xl border border-gray-700 bg-gray-900 text-white text-xs" />
+                    </div>
+                    <div>
+                      <label className="block text-xs font-semibold text-gray-300 mb-1">Details</label>
+                      <textarea rows={4} required placeholder="Provide step-by-step details..." className="w-full px-3 py-2 rounded-xl border border-gray-700 bg-gray-900 text-white text-xs" />
+                    </div>
+                    <button type="submit" className="px-4 py-2 bg-indigo-600 text-white rounded-xl text-xs font-semibold cursor-pointer">Submit Ticket</button>
+                  </form>
+                </div>
+              )}
+
+              {activePlanConfig.supportTier === 'developer' && (
+                <div className="bg-white dark:bg-[#111] p-6 rounded-2xl border border-gray-100 dark:border-gray-800 shadow-sm space-y-6">
+                  <div>
+                    <h2 className="text-lg font-semibold text-gray-900 dark:text-white">Developer Tier Support</h2>
+                    <p className="text-xs text-gray-400 mt-1">Direct developer email channel & community access.</p>
                   </div>
-                )}
-                <div>
-                  <label className="block text-xs font-semibold text-gray-400 mb-1">Email Address</label>
-                  <input type="email" disabled value={user?.email || ""} className="w-full px-3 py-2 rounded-lg border border-gray-700 bg-gray-900 text-gray-500 text-xs" />
+                  <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
+                    <div className="p-4 rounded-xl border border-indigo-500/20 bg-indigo-500/5 space-y-2">
+                      <Mail className="w-6 h-6 text-indigo-500" />
+                      <h3 className="text-sm font-bold text-white">Direct Developer Email</h3>
+                      <p className="text-xs text-gray-400 font-mono">dev-support@bbot.ai</p>
+                      <p className="text-[11px] text-gray-500">Priority response within 6 hours</p>
+                    </div>
+                    <div className="p-4 rounded-xl border border-indigo-500/20 bg-indigo-500/5 space-y-2">
+                      <Zap className="w-6 h-6 text-indigo-500" />
+                      <h3 className="text-sm font-bold text-white">Discord Community Link</h3>
+                      <p className="text-xs text-indigo-400 font-mono">discord.gg/bbot-developers</p>
+                      <p className="text-[11px] text-gray-500">Real-time technical assistance</p>
+                    </div>
+                  </div>
                 </div>
-                <div>
-                  <label className="block text-xs font-semibold text-gray-300 mb-1">Full Name</label>
-                  <input type="text" value={fullName} onChange={(e) => setFullName(e.target.value)} className="w-full px-3 py-2 rounded-lg border border-gray-700 bg-gray-900 text-white text-xs" />
+              )}
+
+              {activePlanConfig.supportTier === 'founder_priority' && (
+                <div className="bg-white dark:bg-[#111] p-6 rounded-2xl border border-amber-500/20 shadow-sm space-y-6">
+                  <div className="flex items-center gap-2">
+                    <Sparkles className="w-5 h-5 text-amber-500" />
+                    <h2 className="text-lg font-semibold text-gray-900 dark:text-white">Founder Priority VIP Support</h2>
+                  </div>
+                  <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
+                    <div className="p-5 rounded-xl border border-amber-500/30 bg-amber-500/10 space-y-2">
+                      <span className="text-[10px] font-bold px-2 py-0.5 rounded-full bg-amber-500 text-black">FOUNDER VIP</span>
+                      <h3 className="text-sm font-bold text-white mt-1">Founder Email Badge</h3>
+                      <p className="text-xs text-amber-300 font-mono">founder@bbot.ai</p>
+                      <p className="text-[11px] text-gray-400">Direct response from founders within 1 hour</p>
+                    </div>
+                    <div className="p-5 rounded-xl border border-amber-500/30 bg-amber-500/10 space-y-2">
+                      <span className="text-[10px] font-bold px-2 py-0.5 rounded-full bg-indigo-500 text-white">DEDICATED HANDLE</span>
+                      <h3 className="text-sm font-bold text-white mt-1">Dedicated Discord Handle</h3>
+                      <p className="text-xs text-indigo-300 font-mono">@bbot_founder_vip</p>
+                      <p className="text-[11px] text-gray-400">24/7 dedicated Discord VIP channel</p>
+                    </div>
+                  </div>
                 </div>
-                <div>
-                  <label className="block text-xs font-semibold text-gray-300 mb-1">Date of Birth</label>
-                  <input type="date" value={dob} onChange={(e) => setDob(e.target.value)} className="w-full px-3 py-2 rounded-lg border border-gray-700 bg-gray-900 text-white text-xs" />
-                </div>
-                <button type="submit" disabled={updatingProfile} className="w-full py-2.5 rounded-lg bg-indigo-600 text-white text-xs font-semibold cursor-pointer">
-                  {updatingProfile ? "Saving..." : "Save Profile"}
-                </button>
-              </form>
+              )}
             </div>
           )}
 
