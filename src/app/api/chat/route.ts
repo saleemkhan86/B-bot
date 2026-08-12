@@ -2,6 +2,9 @@ import { NextResponse, NextRequest } from 'next/server';
 import { createClient as createSupabaseClient } from '@supabase/supabase-js';
 import { createClient } from '@/utils/supabase/server';
 import { getPlanConfig } from '@/config/plans';
+import { rewriteQuery } from '@/utils/rag/queryRewriter';
+import { retrieveHybridContext, RetrievedChunk } from '@/utils/rag/hybridRetriever';
+
 
 export const dynamic = 'force-dynamic';
 
@@ -440,38 +443,17 @@ export async function POST(req: NextRequest) {
 
     console.log(`[chat/route] bot=${bot_id} model=${activeModel} temp=${activeTemp}`);
 
-    // ── 13. RAG context (ISOLATED — never throws up) ──────────
-    // Each retrieval path has its own try/catch inside fetchRagContext.
-    // If everything fails, ragContext = '' and we continue to Groq.
-    let ragContext = '';
-    try {
-      const supabase = createSupabaseClient(
-        process.env.NEXT_PUBLIC_SUPABASE_URL!,
-        process.env.SUPABASE_SERVICE_ROLE_KEY || process.env.NEXT_PUBLIC_SUPABASE_ANON_KEY!
-      );
-      ragContext = await fetchRagContext(supabase, bot_id, trimmed);
-    } catch (e) {
-      console.warn('[chat/route] RAG retrieval failed — continuing without context:', e);
-      ragContext = '';
-    }
-
-    console.log(`[chat/route] context length: ${ragContext.length} chars`);
-
-    // ── 14. Build conversation history ────────────────────────
-    // Priority 1: use client-supplied messages[] (last 10, excluding the current user turn).
-    // Priority 2: fetch from DB (last 10 turns by session_id).
+    // ── 13. Build conversation history ────────────────────────
     let history: { role: string; content: string }[] = [];
 
     if (bodyMessages && bodyMessages.length > 1) {
-      // Slice to last 10, exclude the final message (current user turn — added separately in groqMessages)
       history = bodyMessages
-        .slice(-11, -1)           // up to 10 prior turns
+        .slice(-11, -1)
         .filter((m) => m.role === 'user' || m.role === 'assistant')
         .map((m) => ({ role: m.role, content: String(m.content ?? '').trim() }))
         .filter((m) => m.content.length > 0);
       console.log(`[chat/route] using client-supplied history: ${history.length} turns`);
     } else {
-      // Fallback: reconstruct from DB
       try {
         const { data: rows, error: histErr } = await db
           .from('chat_messages')
@@ -480,11 +462,8 @@ export async function POST(req: NextRequest) {
           .order('created_at', { ascending: false })
           .limit(11);
 
-        if (histErr) {
-          console.warn('[chat/route] history fetch error (ignoring):', histErr.message);
-        } else {
+        if (!histErr) {
           let r = rows ?? [];
-          // Drop the message we just inserted so it doesn't appear twice
           if (r.length > 0 && r[0].sender === 'user' && r[0].message_text === trimmed) {
             r = r.slice(1);
           }
@@ -492,7 +471,7 @@ export async function POST(req: NextRequest) {
             .slice(0, 10)
             .reverse()
             .map((m: { sender: string; message_text: string | null }) => ({
-              role:    m.sender === 'bot' ? 'assistant' : 'user',
+              role: m.sender === 'bot' ? 'assistant' : 'user',
               content: (m.message_text ?? '').trim(),
             }))
             .filter((m) => m.content.length > 0);
@@ -503,9 +482,26 @@ export async function POST(req: NextRequest) {
       }
     }
 
-    // ── 15. Build system prompt (SiteGPT-style) ───────────────
-    // If context is available, inject it into a strict RAG template.
-    // Otherwise fall back to the bot's custom system prompt.
+    // ── 14. Query Rewriting & Contextualization ───────────────
+    const searchTargetQuery = await rewriteQuery(trimmed, history);
+
+    // ── 15. Hybrid RAG Retrieval (Vector + Full-Text Keyword Search) ───────
+    let retrievedChunks: RetrievedChunk[] = [];
+    let ragContext = '';
+    try {
+      retrievedChunks = await retrieveHybridContext(bot_id, searchTargetQuery, 10);
+      if (retrievedChunks.length > 0) {
+        ragContext = retrievedChunks
+          .map((c) => `[Source: ${c.pageTitle || 'Website'} (${c.sourceUrl})]\n${c.content}`)
+          .join('\n\n---\n\n');
+      }
+    } catch (e) {
+      console.warn('[chat/route] Hybrid RAG retrieval exception:', e);
+    }
+
+    console.log(`[chat/route] retrieved ${retrievedChunks.length} chunks (${ragContext.length} chars)`);
+
+    // ── 16. Build System Prompt (SiteGPT-style Factual Guardrails) ───────────
     const leadCaptured = body.leadCaptured === true || body.lead_captured === true;
     let systemPrompt: string;
     if (ragContext) {
@@ -542,6 +538,7 @@ export async function POST(req: NextRequest) {
         .join('\n\n')
         .trim();
     }
+
 
     // ── 16. Call Groq ──────────────────────────────────────────
     // Every message content field is validated — Groq rejects empty strings.
@@ -629,8 +626,16 @@ export async function POST(req: NextRequest) {
       console.error('[chat/route] bot reply insert exception:', e);
     }
 
-    console.log(`[chat/route] 200 OK  session=${sessionId}  reply_len=${botReply.length}  msg_id=${botMessageId}`);
-    return NextResponse.json({ response: botReply, messageId: botMessageId }, { headers: corsHeaders });
+    const sources = retrievedChunks.map((c) => ({
+      title: c.pageTitle,
+      url: c.sourceUrl,
+      heading: c.heading,
+      snippet: c.content.slice(0, 150),
+    }));
+
+    console.log(`[chat/route] 200 OK  session=${sessionId}  reply_len=${botReply.length}  msg_id=${botMessageId} sources=${sources.length}`);
+    return NextResponse.json({ response: botReply, messageId: botMessageId, sources }, { headers: corsHeaders });
+
 
   } catch (err: unknown) {
     // Top-level safety net — catches anything not caught by the inner blocks.

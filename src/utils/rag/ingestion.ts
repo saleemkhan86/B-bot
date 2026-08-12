@@ -1,0 +1,231 @@
+import { createClient } from '@supabase/supabase-js';
+import { crawlWebsite } from './crawler';
+import { normalizeDocument } from './normalizer';
+import { chunkDocument, SemanticChunk } from './chunker';
+import { generateBatchEmbeddings } from './embeddings';
+
+function getAdminDb() {
+  const url = process.env.NEXT_PUBLIC_SUPABASE_URL;
+  const key = process.env.SUPABASE_SERVICE_ROLE_KEY || process.env.NEXT_PUBLIC_SUPABASE_ANON_KEY;
+  if (!url || !key) throw new Error('[Ingestion] Supabase credentials missing');
+  return createClient(url, key, { auth: { persistSession: false } });
+}
+
+export type JobStatus = 'PENDING' | 'CRAWLING' | 'PROCESSING' | 'EMBEDDING' | 'INDEXING' | 'COMPLETED' | 'FAILED';
+
+export interface IngestionJobRecord {
+  id: string;
+  bot_id: string;
+  tenant_id?: string | null;
+  starting_url: string;
+  status: JobStatus;
+  pages_discovered: number;
+  pages_crawled: number;
+  pages_failed: number;
+  total_chunks: number;
+  total_chars: number;
+  error_message?: string | null;
+  created_at: string;
+}
+
+export async function createIngestionJob(botId: string, startingUrl: string, tenantId?: string): Promise<string> {
+  const db = getAdminDb();
+  const { data, error } = await db
+    .from('ingestion_jobs')
+    .insert({
+      bot_id: botId,
+      tenant_id: tenantId || null,
+      starting_url: startingUrl,
+      status: 'PENDING',
+    })
+    .select('id')
+    .single();
+
+  if (error || !data) {
+    console.error('[Ingestion] Failed to create job record:', error);
+    // Fall back to a generated UUID string if DB insert fails
+    return crypto.randomUUID();
+  }
+
+  return data.id;
+}
+
+export async function updateJobStatus(
+  jobId: string,
+  status: JobStatus,
+  details: Partial<IngestionJobRecord> = {}
+) {
+  try {
+    const db = getAdminDb();
+    await db
+      .from('ingestion_jobs')
+      .update({
+        status,
+        ...details,
+        updated_at: new Date().toISOString(),
+      })
+      .eq('id', jobId);
+  } catch (err) {
+    console.warn(`[Ingestion] Could not update job ${jobId} status:`, err);
+  }
+}
+
+/**
+ * Runs the full end-to-end ingestion pipeline asynchronously.
+ */
+export async function runIngestionPipeline(
+  jobId: string,
+  botId: string,
+  startingUrl: string,
+  tenantId?: string,
+  maxPages = 15
+): Promise<{ success: boolean; pagesCrawled: number; totalChunks: number; totalChars: number }> {
+  const db = getAdminDb();
+
+  try {
+    // 1. CRAWLING
+    await updateJobStatus(jobId, 'CRAWLING');
+    console.log(`[Pipeline] Job ${jobId} crawling ${startingUrl}`);
+
+    const crawlResult = await crawlWebsite({ startingUrl, maxPages });
+    await updateJobStatus(jobId, 'CRAWLING', {
+      pages_discovered: crawlResult.pagesDiscovered,
+      pages_crawled: crawlResult.pagesCrawled,
+      pages_failed: crawlResult.pagesFailed,
+    });
+
+    if (crawlResult.pages.length === 0) {
+      await updateJobStatus(jobId, 'FAILED', {
+        error_message: 'Unreachable website or zero extractable content.',
+      });
+      return { success: false, pagesCrawled: 0, totalChunks: 0, totalChars: 0 };
+    }
+
+    // 2. PROCESSING & CHUNKING
+    await updateJobStatus(jobId, 'PROCESSING');
+    console.log(`[Pipeline] Job ${jobId} processing ${crawlResult.pages.length} pages`);
+
+    const recordsToInsert: {
+      bot_id: string;
+      tenant_id: string | null;
+      source_id: string;
+      source_type: string;
+      source_url: string;
+      canonical_url: string;
+      page_title: string;
+      heading: string;
+      content_type: string;
+      content: string;
+      document_version: number;
+      chunk_index: number;
+      content_hash: string;
+      chunk_hash: string;
+      embedding?: number[] | null;
+    }[] = [];
+
+    let totalChars = 0;
+
+    for (const page of crawlResult.pages) {
+      // Differential Sync Check: See if content_hash already exists for this bot & source_url
+      const { data: existingRows } = await db
+        .from('website_data')
+        .select('content_hash')
+        .eq('bot_id', botId)
+        .eq('source_url', page.url)
+        .limit(1);
+
+      if (existingRows && existingRows.length > 0 && existingRows[0].content_hash === page.contentHash) {
+        console.log(`[Pipeline] Differential sync: skipping unchanged page ${page.url}`);
+        continue;
+      }
+
+      // If page updated or new, clear stale chunks for this page
+      await db.from('website_data').delete().eq('bot_id', botId).eq('source_url', page.url);
+
+      const normalized = normalizeDocument(page);
+      const chunks: SemanticChunk[] = chunkDocument(normalized);
+
+      for (const chunk of chunks) {
+        totalChars += chunk.content.length;
+        recordsToInsert.push({
+          bot_id: botId,
+          tenant_id: tenantId || null,
+          source_id: jobId,
+          source_type: 'website_crawl',
+          source_url: page.url,
+          canonical_url: page.canonicalUrl,
+          page_title: page.title,
+          heading: chunk.heading,
+          content_type: page.contentType,
+          content: chunk.content,
+          document_version: 1,
+          chunk_index: chunk.chunkIndex,
+          content_hash: page.contentHash,
+          chunk_hash: chunk.chunkHash,
+        });
+      }
+    }
+
+    if (recordsToInsert.length === 0) {
+      // All pages were skipped because hashes matched existing DB content!
+      console.log(`[Pipeline] Job ${jobId} completed — all pages up-to-date.`);
+      await updateJobStatus(jobId, 'COMPLETED', {
+        pages_crawled: crawlResult.pagesCrawled,
+        total_chunks: 0,
+        total_chars: 0,
+      });
+      return { success: true, pagesCrawled: crawlResult.pagesCrawled, totalChunks: 0, totalChars: 0 };
+    }
+
+    // 3. EMBEDDING
+    await updateJobStatus(jobId, 'EMBEDDING', { total_chunks: recordsToInsert.length, total_chars: totalChars });
+    console.log(`[Pipeline] Job ${jobId} generating embeddings for ${recordsToInsert.length} chunks`);
+
+    const chunkTexts = recordsToInsert.map((r) => r.content);
+    const embeddings = await generateBatchEmbeddings(chunkTexts);
+
+    for (let i = 0; i < recordsToInsert.length; i++) {
+      if (embeddings[i]) {
+        recordsToInsert[i].embedding = embeddings[i];
+      }
+    }
+
+    // 4. INDEXING
+    await updateJobStatus(jobId, 'INDEXING');
+    console.log(`[Pipeline] Job ${jobId} storing chunks into database`);
+
+    const BATCH_INSERT_SIZE = 50;
+    for (let i = 0; i < recordsToInsert.length; i += BATCH_INSERT_SIZE) {
+      const batch = recordsToInsert.slice(i, i + BATCH_INSERT_SIZE);
+      const { error: insertErr } = await db.from('website_data').insert(batch);
+      if (insertErr) {
+        console.error('[Pipeline] Batch insert error:', insertErr);
+        throw new Error(`Database storage failure: ${insertErr.message}`);
+      }
+    }
+
+    // Update Bot's website_url
+    await db.from('bots').update({ website_url: startingUrl }).eq('id', botId);
+
+    // 5. COMPLETED
+    await updateJobStatus(jobId, 'COMPLETED', {
+      pages_crawled: crawlResult.pagesCrawled,
+      pages_failed: crawlResult.pagesFailed,
+      total_chunks: recordsToInsert.length,
+      total_chars: totalChars,
+    });
+
+    console.log(`[Pipeline] Job ${jobId} finished successfully! Saved ${recordsToInsert.length} chunks.`);
+    return {
+      success: true,
+      pagesCrawled: crawlResult.pagesCrawled,
+      totalChunks: recordsToInsert.length,
+      totalChars,
+    };
+  } catch (pipelineErr: unknown) {
+    const msg = pipelineErr instanceof Error ? pipelineErr.message : String(pipelineErr);
+    console.error(`[Pipeline] Job ${jobId} failed:`, msg);
+    await updateJobStatus(jobId, 'FAILED', { error_message: msg });
+    return { success: false, pagesCrawled: 0, totalChunks: 0, totalChars: 0 };
+  }
+}

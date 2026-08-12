@@ -58,14 +58,49 @@ CREATE TABLE IF NOT EXISTS public.chat_messages (
     created_at TIMESTAMP WITH TIME ZONE DEFAULT timezone('utc'::text, now()) NOT NULL
 );
 
--- 5. Vector Store / Embeddings Table (If used for RAG)
+-- 5. Ingestion Jobs Table (Tracks asynchronous website crawl & indexing jobs)
+CREATE TABLE IF NOT EXISTS public.ingestion_jobs (
+    id UUID DEFAULT uuid_generate_v4() PRIMARY KEY,
+    bot_id UUID REFERENCES public.bots(id) ON DELETE CASCADE NOT NULL,
+    tenant_id UUID REFERENCES public.users(id) ON DELETE CASCADE,
+    starting_url TEXT NOT NULL,
+    status TEXT DEFAULT 'PENDING' NOT NULL CHECK (status IN ('PENDING', 'CRAWLING', 'PROCESSING', 'EMBEDDING', 'INDEXING', 'COMPLETED', 'FAILED')),
+    pages_discovered INT DEFAULT 0 NOT NULL,
+    pages_crawled INT DEFAULT 0 NOT NULL,
+    pages_failed INT DEFAULT 0 NOT NULL,
+    total_chunks INT DEFAULT 0 NOT NULL,
+    total_chars INT DEFAULT 0 NOT NULL,
+    error_message TEXT,
+    details JSONB DEFAULT '{}'::jsonb,
+    created_at TIMESTAMP WITH TIME ZONE DEFAULT timezone('utc'::text, now()) NOT NULL,
+    updated_at TIMESTAMP WITH TIME ZONE DEFAULT timezone('utc'::text, now()) NOT NULL
+);
+
+-- 6. Vector Store / Embeddings & Normalized Knowledge Chunks Table
 CREATE TABLE IF NOT EXISTS public.website_data (
     id UUID DEFAULT uuid_generate_v4() PRIMARY KEY,
     bot_id UUID REFERENCES public.bots(id) ON DELETE CASCADE NOT NULL,
+    tenant_id UUID REFERENCES public.users(id) ON DELETE CASCADE,
+    source_id TEXT,
+    source_type TEXT DEFAULT 'website_crawl',
+    source_url TEXT,
+    canonical_url TEXT,
+    page_title TEXT,
+    heading TEXT,
+    content_type TEXT DEFAULT 'general',
     content TEXT NOT NULL,
     embedding vector(1536),
+    crawl_timestamp TIMESTAMP WITH TIME ZONE DEFAULT timezone('utc'::text, now()),
+    document_version INT DEFAULT 1,
+    chunk_index INT DEFAULT 0,
+    content_hash TEXT,
+    chunk_hash TEXT,
+    fts tsvector GENERATED ALWAYS AS (
+        to_tsvector('english', coalesce(page_title, '') || ' ' || coalesce(heading, '') || ' ' || content)
+    ) STORED,
     created_at TIMESTAMP WITH TIME ZONE DEFAULT timezone('utc'::text, now()) NOT NULL
 );
+
 
 
 -- ==========================================
