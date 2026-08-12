@@ -1,4 +1,4 @@
-import { extractMainContent, ExtractedPageContent } from './extractor';
+import { extractMainContent, classifyContentType, computeHash, ExtractedPageContent } from './extractor';
 
 export interface CrawlOptions {
   startingUrl: string;
@@ -14,35 +14,24 @@ export interface CrawlResult {
   pagesCrawled: number;
   pagesFailed: number;
   pages: ExtractedPageContent[];
-  errors: { url: string; error: string }[];
+  errors: { url: string; error: string; code?: string }[];
 }
 
-/**
- * ── 23. FIRECRAWL ABSTRACTION INTERFACE ──────────────────────────
- * Clean abstraction allowing provider replacement without rewriting ingestion/RAG logic.
- */
 export interface WebsiteCrawler {
   crawl(options: CrawlOptions): Promise<CrawlResult>;
 }
 
-/**
- * Normalizes a URL (removes trailing slashes, fragments, and queries where appropriate)
- */
 export function normalizeUrl(url: string, origin: string): string | null {
   try {
     const parsed = new URL(url, origin);
-    // Only HTTP / HTTPS
     if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') return null;
 
-    // Strict same-domain enforcement
     const originHost = new URL(origin).hostname.replace(/^www\./, '');
     const targetHost = parsed.hostname.replace(/^www\./, '');
     if (targetHost !== originHost) return null;
 
-    // Remove hash/fragment
     parsed.hash = '';
 
-    // Ignore static asset extensions
     if (/\.(png|jpe?g|gif|svg|ico|css|js|pdf|zip|tar|gz|mp4|mp3|woff2?)$/i.test(parsed.pathname)) {
       return null;
     }
@@ -53,9 +42,23 @@ export function normalizeUrl(url: string, origin: string): string | null {
   }
 }
 
-/**
- * Primary Firecrawl Crawler Implementation with Native Cheerio Fallback
- */
+function extractLinks(htmlOrMarkdown: string, baseUrl: string): string[] {
+  const links: string[] = [];
+  // Match HTML hrefs
+  const htmlMatches = [...htmlOrMarkdown.matchAll(/href=["']([^"']+)["']/gi)];
+  for (const m of htmlMatches) {
+    const norm = normalizeUrl(m[1], baseUrl);
+    if (norm) links.push(norm);
+  }
+  // Match Markdown links [text](url)
+  const mdMatches = [...htmlOrMarkdown.matchAll(/\[[^\]]+\]\((https?:\/\/[^\s\)]+)\)/gi)];
+  for (const m of mdMatches) {
+    const norm = normalizeUrl(m[1], baseUrl);
+    if (norm) links.push(norm);
+  }
+  return Array.from(new Set(links));
+}
+
 export class FirecrawlWebsiteCrawler implements WebsiteCrawler {
   async crawl(options: CrawlOptions): Promise<CrawlResult> {
     let targetUrl = options.startingUrl.trim();
@@ -79,10 +82,10 @@ export class FirecrawlWebsiteCrawler implements WebsiteCrawler {
       errors: [],
     };
 
-    // ── Strategy A: Firecrawl Scrape / Crawl API ─────────────────
+    // ── Strategy A: Firecrawl Scrape API ─────────────────────────
     if (firecrawlKey) {
       try {
-        console.log(`[FirecrawlWebsiteCrawler] Firecrawl API scrape starting for ${targetUrl}`);
+        console.log(`[Crawler] Firecrawl API scrape starting for: ${targetUrl}`);
         const fcRes = await fetch('https://api.firecrawl.dev/v1/scrape', {
           method: 'POST',
           headers: {
@@ -94,40 +97,53 @@ export class FirecrawlWebsiteCrawler implements WebsiteCrawler {
             formats: ['markdown', 'html'],
             onlyMainContent: true,
           }),
-          signal: AbortSignal.timeout(20_000),
+          signal: AbortSignal.timeout(25_000),
         });
 
         if (fcRes.ok) {
           const fcData = await fcRes.json();
-          const html = fcData?.data?.html || fcData?.html || '';
-          const markdown = fcData?.data?.markdown || fcData?.markdown || '';
+          const markdown: string = (fcData?.data?.markdown || fcData?.markdown || '').trim();
+          const html: string = (fcData?.data?.html || fcData?.html || '').trim();
+          const title: string = (fcData?.data?.metadata?.title || fcData?.metadata?.title || domain).trim();
+          const description: string = (fcData?.data?.metadata?.description || fcData?.metadata?.description || '').trim();
 
-          if (html || markdown) {
-            const extracted = html
-              ? extractMainContent(html, targetUrl)
-              : {
-                  url: targetUrl,
-                  canonicalUrl: targetUrl,
-                  title: fcData?.data?.metadata?.title || domain,
-                  description: fcData?.data?.metadata?.description || '',
-                  markdown: markdown.trim(),
-                  headings: [],
-                  links: [],
-                  contentType: 'general' as const,
-                  contentHash: Math.abs(markdown.length).toString(36),
-                };
-
-            result.pages.push(extracted);
+          // PHASE 4 FIX: If Firecrawl returns valid Markdown, PRESERVE IT DIRECTLY!
+          if (markdown.length > 20) {
+            const links = extractLinks(html || markdown, targetUrl);
+            result.pages.push({
+              url: targetUrl,
+              canonicalUrl: targetUrl,
+              title: title || targetUrl,
+              description,
+              markdown,
+              headings: [],
+              links,
+              contentType: classifyContentType(targetUrl, markdown),
+              contentHash: computeHash(markdown),
+            });
             result.pagesCrawled = 1;
-            console.log(`[FirecrawlWebsiteCrawler] Firecrawl succeeded for ${targetUrl} (${extracted.markdown.length} chars)`);
+            console.log(`[Crawler] Firecrawl Markdown preserved directly for ${targetUrl} (${markdown.length} chars)`);
+          } else if (html.length > 50) {
+            // Fall back to Cheerio HTML extraction ONLY if Firecrawl Markdown was empty
+            const extracted = extractMainContent(html, targetUrl);
+            if (extracted.markdown.length > 20) {
+              result.pages.push(extracted);
+              result.pagesCrawled = 1;
+              console.log(`[Crawler] Cheerio extracted from Firecrawl HTML for ${targetUrl} (${extracted.markdown.length} chars)`);
+            }
           }
+        } else {
+          const errText = await fcRes.text().catch(() => '');
+          console.warn(`[Crawler] Firecrawl HTTP ${fcRes.status}: ${errText}`);
+          result.errors.push({ url: targetUrl, error: `Firecrawl HTTP ${fcRes.status}`, code: 'FIRECRAWL_HTTP_ERROR' });
         }
       } catch (fcErr) {
-        console.warn('[FirecrawlWebsiteCrawler] Firecrawl API exception, switching to native fallback:', fcErr);
+        console.warn('[Crawler] Firecrawl API exception, switching to fallback:', fcErr);
+        result.errors.push({ url: targetUrl, error: String(fcErr), code: 'FIRECRAWL_EXCEPTION' });
       }
     }
 
-    // ── Strategy B: Native Recursive Cheerio Crawler (Sitemap + Links) ─
+    // ── Strategy B: Native Cheerio Crawler (Sitemap + Recursive Links) ──
     const queue: { url: string; depth: number }[] = [{ url: targetUrl, depth: 0 }];
     const visited = new Set<string>();
 
@@ -154,10 +170,10 @@ export class FirecrawlWebsiteCrawler implements WebsiteCrawler {
             queue.push({ url: norm, depth: 1 });
           }
         }
-        console.log(`[FirecrawlWebsiteCrawler] Sitemap discovered ${locMatches.length} URLs`);
+        console.log(`[Crawler] Sitemap discovered ${locMatches.length} URLs`);
       }
     } catch {
-      // Optional sitemap
+      // Optional
     }
 
     result.pagesDiscovered = queue.length;
@@ -169,7 +185,7 @@ export class FirecrawlWebsiteCrawler implements WebsiteCrawler {
       visited.add(item.url);
 
       try {
-        console.log(`[FirecrawlWebsiteCrawler] Fetching page (${result.pagesCrawled + 1}/${maxPages}): ${item.url}`);
+        console.log(`[Crawler] Fetching page (${result.pagesCrawled + 1}/${maxPages}): ${item.url}`);
         const res = await fetch(item.url, {
           headers: {
             'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) B.bot Knowledge Crawler/1.0',
@@ -180,7 +196,7 @@ export class FirecrawlWebsiteCrawler implements WebsiteCrawler {
 
         if (!res.ok) {
           result.pagesFailed++;
-          result.errors.push({ url: item.url, error: `HTTP ${res.status} ${res.statusText}` });
+          result.errors.push({ url: item.url, error: `HTTP ${res.status} ${res.statusText}`, code: 'WEBSITE_HTTP_ERROR' });
           continue;
         }
 
@@ -204,22 +220,22 @@ export class FirecrawlWebsiteCrawler implements WebsiteCrawler {
               }
             }
           }
+        } else {
+          result.pagesFailed++;
+          result.errors.push({ url: item.url, error: 'Extraction resulted in zero text', code: 'EXTRACTION_EMPTY' });
         }
       } catch (err: unknown) {
         result.pagesFailed++;
         const msg = err instanceof Error ? err.message : String(err);
-        result.errors.push({ url: item.url, error: msg });
+        result.errors.push({ url: item.url, error: msg, code: 'WEBSITE_UNREACHABLE' });
       }
     }
 
-    console.log(`[FirecrawlWebsiteCrawler] Complete for ${domain}. Crawled: ${result.pagesCrawled}, Failed: ${result.pagesFailed}`);
+    console.log(`[Crawler] Crawl complete for ${domain}. Pages crawled: ${result.pagesCrawled}, failed: ${result.pagesFailed}`);
     return result;
   }
 }
 
-/**
- * Exported crawler function using the FirecrawlWebsiteCrawler abstraction
- */
 export async function crawlWebsite(options: CrawlOptions): Promise<CrawlResult> {
   const crawler: WebsiteCrawler = new FirecrawlWebsiteCrawler();
   return crawler.crawl(options);

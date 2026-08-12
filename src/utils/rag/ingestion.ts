@@ -94,12 +94,21 @@ export async function runIngestionPipeline(
       pages_failed: crawlResult.pagesFailed,
     });
 
+    console.log(`[Pipeline Stage: Crawl Result] Discovered: ${crawlResult.pagesDiscovered}, Crawled: ${crawlResult.pagesCrawled}, Pages extracted: ${crawlResult.pages.length}`);
+
     if (crawlResult.pages.length === 0) {
+      const firstErr = crawlResult.errors[0];
+      const errCode = firstErr?.code || 'EXTRACTION_EMPTY';
+      const errDetail = firstErr?.error || 'Unreachable website or zero extractable text content.';
+      const fullErrMsg = `[${errCode}] ${errDetail}`;
+
+      console.warn(`[Pipeline Fail] ${fullErrMsg}`);
       await updateJobStatus(jobId, 'FAILED', {
-        error_message: 'Unreachable website or zero extractable content.',
+        error_message: fullErrMsg,
       });
       return { success: false, pagesCrawled: 0, totalChunks: 0, totalChars: 0 };
     }
+
 
     // 2. PROCESSING & CHUNKING
     await updateJobStatus(jobId, 'PROCESSING');
