@@ -4,7 +4,7 @@ import { createIngestionJob, runIngestionPipeline } from '@/utils/rag/ingestion'
 
 export const dynamic = 'force-dynamic';
 
-// ── Plan Quotas (1 page = 2,500 characters) ───────────────────
+// ── Plan Quotas ────────────────────────────────────────────────
 const PLAN_QUOTAS: Record<string, { charLimit: number; maxBots: number; maxPages: number; label: string }> = {
   try_it:  { charLimit:    500_000, maxBots: 1, maxPages: 200, label: 'Try It'  },
   starter: { charLimit:  2_500_000, maxBots: 2, maxPages: 1000, label: 'Starter' },
@@ -14,17 +14,21 @@ const PLAN_QUOTAS: Record<string, { charLimit: number; maxBots: number; maxPages
 const DEFAULT_QUOTA = PLAN_QUOTAS.try_it;
 
 // ── CORS Helper ───────────────────────────────────────────────
+// Include both the production origin (fawzbot11) and localhost for dev.
+// NOTE: estateflow11.netlify.app was a stale leftover from a different project.
 function getCorsHeaders(req: Request) {
-  const origin = req.headers.get('origin');
+  const origin = req.headers.get('origin') || '';
+
   const allowedOrigins = [
-    'https://estateflow11.netlify.app',
+    'https://fawzbot11.netlify.app',   // ← production B.bot frontend
     'http://localhost:5173',
     'http://localhost:3000',
     'http://127.0.0.1:5173',
     'http://127.0.0.1:3000',
   ];
 
-  let allowedOrigin = 'https://estateflow11.netlify.app';
+  // Always start with a safe fallback; override if origin is in the allow-list.
+  let allowedOrigin = 'https://fawzbot11.netlify.app';
   if (origin) {
     const isAllowed =
       allowedOrigins.includes(origin) ||
@@ -57,57 +61,121 @@ function makeAdminDb() {
 export async function POST(req: Request) {
   const corsHeaders = getCorsHeaders(req);
 
+  // ── Structured diagnostics (safe — never logs secrets or tokens) ──
+  const diag: Record<string, unknown> = {
+    botIdPresent: false,
+    urlPresent: false,
+    urlValid: false,
+    botFound: false,
+    pipelineStarted: false,
+  };
+
   try {
-    const body = await req.json();
-    let { url, website_url, botId, bot_id } = body;
+    // 1. Parse body
+    let body: Record<string, unknown>;
+    try {
+      body = await req.json();
+    } catch {
+      console.error('[SCRAPE] Invalid JSON body');
+      return NextResponse.json({ error: 'Invalid JSON body.' }, { status: 400, headers: corsHeaders });
+    }
+
+    const { url, website_url, botId, bot_id } = body as Record<string, string | undefined>;
 
     let targetUrl: string = (url || website_url || '').trim();
     const targetBotId: string = (botId || bot_id || '').trim();
 
-    // 1. Validation
+    diag.botIdPresent = Boolean(targetBotId);
+    diag.urlPresent   = Boolean(targetUrl);
+
+    // 2. Input validation — return 400 ONLY for bad client input
     if (!targetBotId) {
+      console.warn('[SCRAPE] Missing botId', diag);
       return NextResponse.json({ error: 'Missing botId parameter.' }, { status: 400, headers: corsHeaders });
     }
     if (!targetUrl) {
+      console.warn('[SCRAPE] Missing URL', diag);
       return NextResponse.json({ error: 'Missing website URL parameter.' }, { status: 400, headers: corsHeaders });
     }
+
+    // Normalize — prepend https:// if protocol is missing
     if (!/^https?:\/\//i.test(targetUrl)) {
       targetUrl = `https://${targetUrl}`;
     }
 
     try {
       new URL(targetUrl);
+      diag.urlValid = true;
     } catch {
+      console.warn('[SCRAPE] Invalid URL format:', targetUrl, diag);
       return NextResponse.json({ error: 'Invalid URL format provided.' }, { status: 400, headers: corsHeaders });
     }
 
     const adminDb = makeAdminDb();
 
-    // 2. Resolve bot & quota
-    const { data: botRow } = await adminDb
+    // 3. Resolve bot — select only columns that actually exist (no `plan` column in bots table)
+    const { data: botRow, error: botFetchErr } = await adminDb
       .from('bots')
-      .select('id, plan, user_id')
+      .select('id, user_id')
       .eq('id', targetBotId)
       .maybeSingle();
 
-    const tenantId = botRow?.user_id;
-    const planKey = (botRow?.plan || 'try_it').toLowerCase();
-    const quota = PLAN_QUOTAS[planKey] ?? DEFAULT_QUOTA;
-
-    // 3. Create Async Crawl Job
-    const jobId = await createIngestionJob(targetBotId, targetUrl, tenantId);
-
-    console.log(`[SCRAPE] Initiated job ${jobId} for bot=${targetBotId} (${targetUrl})`);
-
-    // 4. Run Ingestion Pipeline (Multi-page crawling, normalization, semantic chunking, embeddings, indexing)
-    const pipelineResult = await runIngestionPipeline(jobId, targetBotId, targetUrl, tenantId, Math.min(quota.maxPages, 15));
-
-    if (!pipelineResult.success) {
+    if (botFetchErr) {
+      console.error('[SCRAPE] Bot fetch DB error:', botFetchErr.message, diag);
       return NextResponse.json(
-        { error: 'Inaccessible website or zero extractable text content.', jobId, success: false },
-        { status: 400, headers: corsHeaders }
+        { error: 'Database error resolving bot. Please try again.' },
+        { status: 500, headers: corsHeaders }
       );
     }
+
+    diag.botFound = Boolean(botRow);
+
+    if (!botRow) {
+      console.warn('[SCRAPE] Bot not found:', targetBotId, diag);
+      return NextResponse.json(
+        { error: 'Bot not found. Verify the bot ID and try again.' },
+        { status: 404, headers: corsHeaders }
+      );
+    }
+
+    const tenantId = botRow.user_id as string | undefined;
+
+    // Use default quota for all bots (plan lookup requires a subscriptions table query; keep it simple for now)
+    const quota = DEFAULT_QUOTA;
+
+    // 4. Create ingestion job record
+    const jobId = await createIngestionJob(targetBotId, targetUrl, tenantId);
+
+    console.log(`[SCRAPE] Job ${jobId} initiated — bot=${targetBotId} url=${targetUrl}`);
+    diag.pipelineStarted = true;
+
+    // 5. Run ingestion pipeline synchronously.
+    //    On Netlify, ensure the function timeout is >= 26s (set in netlify.toml).
+    //    The pipeline itself limits Firecrawl to 25s + adds ~5s for DB writes.
+    const pipelineResult = await runIngestionPipeline(
+      jobId,
+      targetBotId,
+      targetUrl,
+      tenantId,
+      Math.min(quota.maxPages, 15)
+    );
+
+    if (!pipelineResult.success) {
+      // This is an INFRA / content failure — NOT a bad client request.
+      // Return 422 (Unprocessable) so the frontend can distinguish it from 400 (bad input).
+      console.warn(`[SCRAPE] Pipeline failed for job ${jobId}`, diag);
+      return NextResponse.json(
+        {
+          error: 'Could not extract usable content from the website. The site may be inaccessible, behind authentication, or contain no readable text.',
+          jobId,
+          success: false,
+          diag,
+        },
+        { status: 422, headers: corsHeaders }
+      );
+    }
+
+    console.log(`[SCRAPE] Job ${jobId} success — pages=${pipelineResult.pagesCrawled} chunks=${pipelineResult.totalChunks}`);
 
     return NextResponse.json(
       {
@@ -116,14 +184,16 @@ export async function POST(req: Request) {
         pages_crawled: pipelineResult.pagesCrawled,
         chunks_saved: pipelineResult.totalChunks,
         total_chars: pipelineResult.totalChars,
-        plan: planKey,
         quota_limit: quota.charLimit,
       },
       { status: 200, headers: corsHeaders }
     );
   } catch (err: unknown) {
     const msg = err instanceof Error ? err.message : String(err);
-    console.error('[SCRAPE] Pipeline error:', msg);
-    return NextResponse.json({ error: `Knowledge ingestion error: ${msg}` }, { status: 500, headers: corsHeaders });
+    console.error('[SCRAPE] Unhandled pipeline error:', msg, diag);
+    return NextResponse.json(
+      { error: `Knowledge ingestion error: ${msg}`, diag },
+      { status: 500, headers: corsHeaders }
+    );
   }
 }

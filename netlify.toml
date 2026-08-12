@@ -1,0 +1,44 @@
+[build]
+  command = "npm run build"
+  publish = ".next"
+
+# Extend serverless function timeout for long-running ingestion jobs (26s = Netlify max on paid plans; 10s is free-tier default)
+# This gives Firecrawl + DB time to complete.
+[functions]
+  # Node 20 runtime for all functions
+  node_bundler = "nft"
+
+[functions."api/scrape"]
+  # Allow up to 26 seconds for the scrape function (Netlify background functions can go to 900s)
+  # If you're on Netlify Pro/Business you can set this higher.
+  timeout = 26
+
+[[headers]]
+  for = "/api/*"
+  [headers.values]
+    Access-Control-Allow-Methods = "GET, POST, OPTIONS, PUT, PATCH, DELETE"
+    Access-Control-Allow-Headers = "Content-Type, Authorization, X-Requested-With"
+    Access-Control-Max-Age = "86400"
+
+[[headers]]
+  for = "/_next/static/*"
+  [headers.values]
+    Cache-Control = "public, max-age=31536000, immutable"
+
+[[headers]]
+  for = "/embed/*"
+  [headers.values]
+    Content-Security-Policy = "frame-ancestors *"
+    X-Frame-Options = "ALLOWALL"
+
+[[redirects]]
+  from = "/_next/image"
+  to = "/.netlify/images?url=:url&w=:width&q=:quality"
+  status = 200
+  force = false
+
+[[redirects]]
+  from = "/_ipx/*"
+  to = "/.netlify/images?url=:url&w=:width&q=:quality"
+  status = 200
+  force = false

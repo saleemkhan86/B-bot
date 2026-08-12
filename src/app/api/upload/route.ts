@@ -7,7 +7,7 @@ export const dynamic = 'force-dynamic';
 function getCorsHeaders(req: Request) {
   const origin = req.headers.get('origin');
   const allowedOrigins = [
-    'https://estateflow11.netlify.app',
+    'https://fawzbot11.netlify.app',   // ← production B.bot frontend
     'http://localhost:5173',
     'http://localhost:3000',
     'http://127.0.0.1:5173',
@@ -15,7 +15,7 @@ function getCorsHeaders(req: Request) {
     'null'
   ];
 
-  let allowedOrigin = 'https://estateflow11.netlify.app';
+  let allowedOrigin = 'https://fawzbot11.netlify.app';
   if (origin) {
     const isAllowed = allowedOrigins.includes(origin) ||
       origin.startsWith('http://localhost:') ||
