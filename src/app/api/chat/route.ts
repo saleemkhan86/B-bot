@@ -50,6 +50,7 @@ function makeAdminClient() {
 
 // ── In-memory bot config cache (5 min TTL) ───────────────────
 interface BotDataInfo {
+  name?:            string | null;           // bots.name — TEXT NOT NULL in DB (nullable here for cache compat)
   website_data?:    string | Record<string, unknown> | null;
   system_prompt?:   string | null;
   ai_model?:        string | null;
@@ -403,7 +404,7 @@ export async function POST(req: NextRequest) {
       try {
         const { data, error: botErr } = await db
           .from('bots')
-          .select('id, name, system_prompt, temperature, model_name')
+          .select('id, name, system_prompt, temperature, model_name, fallback_response, groq_api_key')
           .eq('id', bot_id)
           .maybeSingle();
 
