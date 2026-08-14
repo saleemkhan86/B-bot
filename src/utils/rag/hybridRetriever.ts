@@ -1,5 +1,5 @@
 import { createClient } from '@supabase/supabase-js';
-import { generateEmbedding } from './embeddings';
+// Embeddings temporarily disabled - using PostgreSQL FTS only
 
 export interface RetrievedChunk {
   id: string;
@@ -148,7 +148,7 @@ export async function retrieveHybridResult(
   botId: string,
   query: string,
   candidateLimit = 10,
-  mode: 'hybrid' | 'vector' | 'fts' = 'hybrid',
+  mode: 'hybrid' | 'vector' | 'fts' = 'fts',
   options: HybridRetrievalOptions = {}
 ): Promise<HybridRetrievalResult> {
   const db = getAdminDb();
@@ -160,57 +160,9 @@ export async function retrieveHybridResult(
     };
   }
 
-  // 1. Generate Query Embedding
-  const queryEmbedding =
-    mode !== 'fts'
-      ? Object.prototype.hasOwnProperty.call(options, 'queryEmbedding')
-        ? options.queryEmbedding ?? null
-        : await generateEmbedding(cleanQuery)
-      : null;
+  // FTS-only retrieval (embeddings disabled)
+  // Using PostgreSQL full-text search instead of vector similarity
 
-  // 2. Vector Search Candidates
-  let vectorRanked: RetrievedChunk[] = [];
-  if (mode !== 'fts' && queryEmbedding) {
-    try {
-      const { data: vecDocs } = await db.rpc('match_documents', {
-        query_embedding: queryEmbedding,
-        match_threshold: 0.2,
-        match_count: 30,
-        filter_bot_id: botId,
-      });
-
-      if (vecDocs && vecDocs.length > 0) {
-        vectorRanked = (vecDocs as {
-          id: string;
-          content: string;
-          source_url?: string;
-          page_title?: string;
-          heading?: string;
-          content_type?: string;
-          similarity?: number;
-        }[]).map((doc, idx) => ({
-          id: doc.id,
-          content: doc.content,
-          sourceUrl: doc.source_url || '',
-          pageTitle: doc.page_title || '',
-          heading: doc.heading || '',
-          contentType: doc.content_type || 'general',
-          score: doc.similarity || 0.5,
-          vectorScore: doc.similarity || 0,
-          vectorRank: idx + 1,
-        }));
-      }
-    } catch (e) {
-      console.warn('[HybridRetriever] Vector RPC exception:', e);
-    }
-  }
-
-  if (mode === 'vector') {
-    const chunks = vectorRanked.slice(0, candidateLimit);
-    return { chunks, confidence: computeRetrievalConfidence(chunks, cleanQuery) };
-  }
-
-  // 3. Keyword / Full-Text Search Candidates
   let keywordRanked: RetrievedChunk[] = [];
   try {
     const { data: ftsRows, error: ftsError } = await db.rpc('match_documents_fts', {
@@ -250,76 +202,8 @@ export async function retrieveHybridResult(
     console.warn('[HybridRetriever] FTS RPC exception:', e);
   }
 
-  if (keywordRanked.length === 0) {
-    try {
-      const { data: hybridRows, error: hybridError } = await db.rpc('match_documents_hybrid', {
-        query_text: cleanQuery,
-        query_embedding: null,
-        match_count: 30,
-        filter_bot_id: botId,
-      });
-
-      if (hybridError) {
-        console.warn('[HybridRetriever] Hybrid fallback RPC error:', hybridError.message);
-      } else if (hybridRows && hybridRows.length > 0) {
-        keywordRanked = (hybridRows as {
-          id: string;
-          content: string;
-          source_url?: string;
-          page_title?: string;
-          heading?: string;
-          content_type?: string;
-          score?: number;
-        }[]).map((row, idx) => ({
-          id: row.id,
-          content: row.content,
-          sourceUrl: row.source_url || '',
-          pageTitle: row.page_title || '',
-          heading: row.heading || '',
-          contentType: row.content_type || 'general',
-          score: row.score || 0,
-          ftsScore: row.score || 0,
-          keywordRank: idx + 1,
-        }));
-      }
-    } catch (e) {
-      console.warn('[HybridRetriever] Hybrid fallback RPC exception:', e);
-    }
-  }
-
-  if (mode === 'fts') {
-    const chunks = keywordRanked.slice(0, candidateLimit);
-    return { chunks, confidence: computeRetrievalConfidence(chunks, cleanQuery) };
-  }
-
-  // 4. Reciprocal Rank Fusion (RRF) & Reranking
-  const map = new Map<string, RetrievedChunk>();
-
-  for (const vChunk of vectorRanked) {
-    map.set(vChunk.id, {
-      ...vChunk,
-      vectorRank: vChunk.vectorRank,
-      keywordRank: null,
-    });
-  }
-
-  for (const kChunk of keywordRanked) {
-    const existing = map.get(kChunk.id);
-    if (existing) {
-      existing.keywordRank = kChunk.keywordRank;
-    } else {
-      map.set(kChunk.id, {
-        ...kChunk,
-        vectorRank: null,
-        keywordRank: kChunk.keywordRank,
-      });
-    }
-  }
-
-  const fusedChunks: RetrievedChunk[] = Array.from(map.values()).map((chunk) => {
-    const rrfScore = computeRrfScore(chunk.vectorRank, chunk.keywordRank);
-
-    // Exact title/heading match bonus
+  // Apply title/heading match bonuses
+  const fusedChunks: RetrievedChunk[] = keywordRanked.map((chunk) => {
     const titleMatch = chunk.pageTitle.toLowerCase().includes(cleanQuery.toLowerCase());
     const headingMatch = chunk.heading.toLowerCase().includes(cleanQuery.toLowerCase());
     const exactMatchBonus = Math.min(chunk.exactMatchScore || 0, 3) * 0.001;
@@ -327,7 +211,7 @@ export async function retrieveHybridResult(
 
     return {
       ...chunk,
-      score: rrfScore + matchBonus,
+      score: chunk.score + matchBonus,
       titleMatch,
       headingMatch,
     };
@@ -338,7 +222,7 @@ export async function retrieveHybridResult(
   const chunks = fusedChunks.slice(0, candidateLimit);
   const confidence = computeRetrievalConfidence(chunks, cleanQuery);
   console.log(
-    `[HybridRetriever] RRF hybrid search evaluated ${map.size} total candidates -> returning top ${candidateLimit}; confidence=${confidence.level}`
+    `[HybridRetriever] FTS-only search retrieved ${chunks.length} chunks; confidence=${confidence.level}`
   );
   return { chunks, confidence };
 }

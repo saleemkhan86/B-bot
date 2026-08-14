@@ -1,5 +1,5 @@
 import { createClient } from '@supabase/supabase-js';
-import { generateEmbedding } from './embeddings';
+// Embeddings disabled - using PostgreSQL FTS only
 
 export interface BlockedQuestionMatch {
   blocked: boolean;
@@ -70,20 +70,8 @@ async function getExampleEmbedding(
   db: ReturnType<typeof getAdminDb>,
   row: BlockedQuestionRow
 ): Promise<number[] | null> {
-  const existing = parseEmbedding(row.embedding);
-  if (existing) return existing;
-
-  const generated = await generateEmbedding(row.example_question);
-  if (!generated) return null;
-
-  db.from('bot_blocked_question_examples')
-    .update({ embedding: generated })
-    .eq('id', row.id)
-    .then(({ error }) => {
-      if (error) console.warn('[BlockedQuestions] could not cache example embedding:', error.message);
-    });
-
-  return generated;
+  // Embeddings disabled - return null
+  return null;
 }
 
 export async function evaluateBlockedQuestion(
@@ -114,44 +102,8 @@ export async function evaluateBlockedQuestion(
     const rows = (data || []) as BlockedQuestionRow[];
     if (rows.length === 0) return { blocked: false, reason: 'no_examples' };
 
-    const embedding =
-      queryEmbedding === undefined ? await generateEmbedding(cleanQuestion) : queryEmbedding;
-    if (!embedding) return { blocked: false, reason: 'embedding_unavailable' };
-
-    let best:
-      | {
-          row: BlockedQuestionRow;
-          similarity: number;
-          threshold: number;
-        }
-      | null = null;
-
-    for (const row of rows) {
-      const exampleEmbedding = await getExampleEmbedding(db, row);
-      if (!exampleEmbedding) continue;
-
-      const similarity = cosineSimilarity(embedding, exampleEmbedding);
-      if (similarity === null) continue;
-
-      const threshold = row.threshold ?? 0.82;
-      if (!best || similarity > best.similarity) {
-        best = { row, similarity, threshold };
-      }
-    }
-
-    if (!best) return { blocked: false, reason: 'embedding_unavailable' };
-
-    const blocked = best.similarity >= best.threshold;
-    return {
-      blocked,
-      category: best.row.category,
-      fallbackResponse: best.row.fallback_response || undefined,
-      similarity: best.similarity,
-      threshold: best.threshold,
-      matchedExample: best.row.example_question,
-      queryEmbedding: embedding,
-      reason: blocked ? 'matched' : 'below_threshold',
-    };
+    // Embeddings disabled - cannot compare semantic similarity
+    return { blocked: false, reason: 'embedding_unavailable' };
   } catch (error) {
     console.warn('[BlockedQuestions] evaluation failed:', error);
     return { blocked: false, reason: 'error' };

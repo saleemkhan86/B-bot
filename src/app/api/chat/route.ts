@@ -99,23 +99,8 @@ function isRateLimited(sid: string): boolean {
   return false;
 }
 
-// ── Embedding helper (OpenAI, optional) ─────────────────────
-async function generateEmbedding(text: string): Promise<number[] | null> {
-  const key = process.env.OPENAI_API_KEY;
-  if (!key) return null;
-  try {
-    const res = await fetch('https://api.openai.com/v1/embeddings', {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${key}` },
-      body: JSON.stringify({ input: text, model: 'text-embedding-3-small' }),
-    });
-    if (!res.ok) return null;
-    const json = await res.json();
-    return (json?.data?.[0]?.embedding as number[]) ?? null;
-  } catch {
-    return null;
-  }
-}
+// ── Embedding helper (temporarily disabled) ─────────────────
+// Using PostgreSQL FTS instead of vector embeddings
 
 // ── Extract readable text from a website_data / RAG row ─────
 function rowText(row: Record<string, unknown>): string {
@@ -143,48 +128,44 @@ function keywordScore(chunk: string, queryWords: string[]): number {
 // Context cap: 3,000 characters total across all retrieved chunks.
 //
 // eslint-disable-next-line @typescript-eslint/no-explicit-any, @typescript-eslint/no-unused-vars
+// ── RAG context retrieval (FTS-only, embeddings disabled) ───
 async function fetchRagContext(supabase: any, botId: string, query: string): Promise<string> {
   const MAX_CONTEXT_CHARS = 3000;
 
   try {
-    // Path 1 — pgvector similarity search (requires OPENAI_API_KEY)
-    if (process.env.OPENAI_API_KEY) {
-      try {
-        const embedding = await generateEmbedding(query);
-        if (embedding) {
-          const { data: docs, error } = await supabase.rpc('match_documents', {
-            query_embedding: embedding,
-            match_threshold: 0.5,
-            match_count: 8,
-            filter_bot_id: botId,
-          });
-          if (error) {
-            console.warn('[RAG] pgvector RPC error:', error.message);
-          } else if (docs && docs.length > 0) {
-            // Cap total context at MAX_CONTEXT_CHARS
-            let ctx = '';
-            for (const doc of docs as Record<string, unknown>[]) {
-              const t = rowText(doc);
-              if (!t) continue;
-              if (ctx.length + t.length + 4 > MAX_CONTEXT_CHARS) break;
-              ctx += (ctx ? '\n\n---\n\n' : '') + t;
-            }
-            console.log(`[RAG] vector search: ${docs.length} docs, ${ctx.length} chars`);
-            return ctx;
-          }
+    // Use PostgreSQL FTS via match_documents_fts RPC
+    try {
+      const { data: docs, error } = await supabase.rpc('match_documents_fts', {
+        query_text: query,
+        match_count: 10,
+        filter_bot_id: botId,
+      });
+
+      if (error) {
+        console.warn('[RAG] FTS RPC error:', error.message);
+      } else if (docs && docs.length > 0) {
+        // Cap total context at MAX_CONTEXT_CHARS
+        let ctx = '';
+        for (const doc of docs as Record<string, unknown>[]) {
+          const t = rowText(doc);
+          if (!t) continue;
+          if (ctx.length + t.length + 4 > MAX_CONTEXT_CHARS) break;
+          ctx += (ctx ? '\n\n---\n\n' : '') + t;
         }
-      } catch (e) {
-        console.warn('[RAG] vector search exception — falling through to table scan:', e);
+        console.log(`[RAG] FTS search: ${docs.length} docs, ${ctx.length} chars`);
+        return ctx;
       }
+    } catch (e) {
+      console.warn('[RAG] FTS search exception:', e);
     }
 
-    // Path 2 — direct table scan with keyword-similarity ranking
+    // Fallback: direct table scan with keyword-similarity ranking
     try {
       const { data: chunks, error } = await supabase
         .from('website_data')
         .select('content, url, title')
-        .eq('bot_id', botId)       // strict bot isolation
-        .limit(50);                // fetch candidates, then rank
+        .eq('bot_id', botId)
+        .limit(50);
 
       if (error) {
         console.warn(`[RAG] table scan error for bot ${botId}: ${error.message}`);
@@ -195,7 +176,6 @@ async function fetchRagContext(supabase: any, botId: string, query: string): Pro
         return '';
       }
 
-      // Score each chunk by keyword overlap with the query
       const queryWords = query
         .toLowerCase()
         .split(/\W+/)
@@ -210,14 +190,13 @@ async function fetchRagContext(supabase: any, botId: string, query: string): Pro
         .filter((r) => r.text.length > 0)
         .sort((a, b) => b.score - a.score);
 
-      // Accumulate top chunks up to MAX_CONTEXT_CHARS
       let ctx = '';
       for (const { text } of scored) {
         if (ctx.length + text.length + 4 > MAX_CONTEXT_CHARS) break;
         ctx += (ctx ? '\n\n---\n\n' : '') + text;
       }
 
-      console.log(`[RAG] table scan: ${chunks.length} rows → ${scored.length} scored, ${ctx.length} chars`);
+      console.log(`[RAG] table scan fallback: ${chunks.length} rows → ${scored.length} scored, ${ctx.length} chars`);
       return ctx;
     } catch (e) {
       console.warn('[RAG] table scan exception:', e);
@@ -577,12 +556,8 @@ export async function POST(req: NextRequest) {
         };
       } else {
         searchTargetQuery = await rewriteQuery(trimmed, history);
-        const retrievalResult = await retrieveHybridResult(bot_id, searchTargetQuery, 10, 'hybrid', {
-          queryEmbedding:
-            searchTargetQuery === trimmed && blockedQuestion.queryEmbedding
-              ? blockedQuestion.queryEmbedding
-              : undefined,
-        });
+        // Using FTS-only mode (embeddings disabled)
+        const retrievalResult = await retrieveHybridResult(bot_id, searchTargetQuery, 10, 'fts');
         retrievedChunks = retrievalResult.chunks;
         retrievalConfidence = retrievalResult.confidence;
       }

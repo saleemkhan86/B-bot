@@ -54,40 +54,8 @@ function chunkText(text: string, chunkSize: number = 1500, overlap: number = 200
   return chunks;
 }
 
-// ── Generate OpenAI Embeddings ──────────────────────────────────────────────
-async function generateEmbedding(text: string): Promise<number[] | null> {
-  const apiKey = process.env.OPENAI_API_KEY;
-  if (!apiKey) {
-    console.error('Upload API: OPENAI_API_KEY is not defined.');
-    return null;
-  }
-
-  try {
-    const res = await fetch('https://api.openai.com/v1/embeddings', {
-      method: 'POST',
-      headers: {
-        'Content-Type': 'application/json',
-        'Authorization': `Bearer ${apiKey}`,
-      },
-      body: JSON.stringify({
-        input: text,
-        model: 'text-embedding-3-small',
-      }),
-    });
-
-    if (!res.ok) {
-      const errorText = await res.text();
-      console.error(`OpenAI Embedding API returned status ${res.status}:`, errorText);
-      return null;
-    }
-
-    const data = await res.json();
-    return data.data?.[0]?.embedding || null;
-  } catch (err) {
-    console.error('Error generating OpenAI embedding:', err);
-    return null;
-  }
-}
+// ── Generate Embeddings (temporarily disabled) ────────────────────────────
+// Embeddings disabled - using PostgreSQL FTS only
 
 export async function POST(req: Request) {
   const corsHeaders = getCorsHeaders(req);
@@ -178,19 +146,14 @@ export async function POST(req: Request) {
     const chunks = chunkText(content);
     const recordsToInsert = [];
 
+    // Embeddings disabled - using PostgreSQL FTS only
     for (let i = 0; i < chunks.length; i++) {
       const chunk = chunks[i];
-      let embedding: number[] | null = null;
-      
-      if (process.env.OPENAI_API_KEY) {
-        embedding = await generateEmbedding(chunk);
-      }
 
       recordsToInsert.push({
-        bot_id: botId, // CRITICAL: Strict Multi-tenant isolation binding
+        bot_id: botId,
         title: `${title} (Part ${i + 1}/${chunks.length})`,
         content: chunk,
-        ...(embedding ? { embedding } : {}),
       });
     }
 
