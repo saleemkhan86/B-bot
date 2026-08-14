@@ -59,18 +59,17 @@ function makeAdminClient() {
 
 // ── In-memory bot config cache (5 min TTL) ───────────────────
 interface BotDataInfo {
-  name?:            string | null;           // bots.name — TEXT NOT NULL in DB (nullable here for cache compat)
-  website_data?:    string | Record<string, unknown> | null;
-  system_prompt?:   string | null;
-  ai_model?:        string | null;
-  model_name?:      string | null;
-  temperature?:     number | string | null;
+  name?: string | null;
+  website_data?: string | Record<string, unknown> | null;
+  system_prompt?: string | null;
+  ai_model?: string | null;
+  model_name?: string | null;
+  temperature?: number | string | null;
   fallback_response?: string | null;
-  groq_api_key?:    string | null;
 }
 interface CachedBot { data: BotDataInfo; fetchedAt: number; }
-const botCache    = new Map<string, CachedBot>();
-const CACHE_TTL   = 5 * 60 * 1000;
+const botCache = new Map<string, CachedBot>();
+const CACHE_TTL = 5 * 60 * 1000;
 
 function getCachedBot(id: string): BotDataInfo | null {
   const e = botCache.get(id);
@@ -83,9 +82,9 @@ function setCachedBot(id: string, data: BotDataInfo) {
 }
 
 // ── Per-session rate limiter (1 req / sec) ───────────────────
-const lastReq   = new Map<string, number>();
-const RATE_MS   = 1_000;
-let   lastClean = Date.now();
+const lastReq = new Map<string, number>();
+const RATE_MS = 1_000;
+let lastClean = Date.now();
 
 function isRateLimited(sid: string): boolean {
   const now = Date.now();
@@ -260,8 +259,8 @@ export async function POST(req: NextRequest) {
     if (!rawMessage) return NextResponse.json({ error: 'Missing message' }, { status: 400, headers: corsHeaders });
 
     // ── 3. Session ID – sanitise to valid UUID ──────────────────
-    const UUID_RE     = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
-    const sessionId   = UUID_RE.test(rawSid) ? rawSid : crypto.randomUUID();
+    const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+    const sessionId = UUID_RE.test(rawSid) ? rawSid : crypto.randomUUID();
 
     // ── 4. Rate limit ──────────────────────────────────────────
     if (isRateLimited(sessionId)) {
@@ -413,7 +412,7 @@ export async function POST(req: NextRequest) {
       try {
         const { data, error: botErr } = await db
           .from('bots')
-          .select('id, name, system_prompt, temperature, model_name, fallback_response, groq_api_key')
+          .select('id, name, system_prompt, temperature, model_name, fallback_response')
           .eq('id', bot_id)
           .maybeSingle();
 
@@ -430,10 +429,9 @@ export async function POST(req: NextRequest) {
     }
 
     // ── 9. Resolve Groq API key ────────────────────────────────
-    // Prefer a bot-specific key stored in the DB; fall back to the
-    // server environment variable. If neither is present, return a
-    // clear 500 so the problem is immediately visible in logs.
-    const groqApiKey = botData.groq_api_key?.trim() || process.env.GROQ_API_KEY?.trim() || '';
+    // Use global GROQ_API_KEY from environment variables.
+    // Per-bot API keys are not stored in the database.
+    const groqApiKey = process.env.GROQ_API_KEY?.trim() || '';
     if (!groqApiKey) {
       console.error('[GROQ_CHAT_CRASH]: GROQ_API_KEY is not configured on the server');
       return NextResponse.json(
@@ -452,7 +450,7 @@ export async function POST(req: NextRequest) {
     // ── 12. Resolve system prompt and fallback text ────────────
     const botName = botData.name?.trim() || 'B.bot';
     const systemPromptBase = botData.system_prompt?.trim() || 'You are a helpful customer support assistant.';
-    const customFallback   = botData.fallback_response?.trim() || "I'm sorry, I don't have that information in my knowledge base right now.";
+    const customFallback = botData.fallback_response?.trim() || "I'm sorry, I don't have that information in my knowledge base right now.";
 
     console.log(`[chat/route] bot=${bot_id} model=${activeModel} temp=${activeTemp}`);
 
@@ -687,7 +685,7 @@ export async function POST(req: NextRequest) {
     const groqMessages = [
       { role: 'system' as const, content: systemPrompt },
       ...history,
-      { role: 'user'   as const, content: trimmed },
+      { role: 'user' as const, content: trimmed },
     ].filter(
       (m): m is { role: 'system' | 'user' | 'assistant'; content: string } =>
         typeof m.content === 'string' && m.content.trim().length > 0
@@ -705,12 +703,12 @@ export async function POST(req: NextRequest) {
           Authorization: `Bearer ${groqApiKey}`,
         },
         body: JSON.stringify({
-          model:                activeModel,
-          messages:             groqMessages,
-          temperature:          activeTemp,
+          model: activeModel,
+          messages: groqMessages,
+          temperature: activeTemp,
           max_completion_tokens: 1024,
-          top_p:                1,
-          stream:               false,
+          top_p: 1,
+          stream: false,
         }),
         signal: req.signal,
       });
@@ -722,7 +720,7 @@ export async function POST(req: NextRequest) {
           ? 'AI rate limit reached — please try again in a moment.'
           : customFallback;
       } else {
-        const json  = await groqRes.json();
+        const json = await groqRes.json();
         const choice = json?.choices?.[0]?.message?.content;
         botReply = (typeof choice === 'string' && choice.trim()) ? choice.trim() : customFallback;
       }
@@ -785,7 +783,7 @@ export async function POST(req: NextRequest) {
       if (replyErr) {
         // Legacy schema fallback ('message' column)
         if (replyErr.message.includes('schema cache') || replyErr.message.includes('column') ||
-            (replyErr as { code?: string }).code === 'PGRST204') {
+          (replyErr as { code?: string }).code === 'PGRST204') {
           const { data: legacyData } = await db
             .from('chat_messages')
             .insert({

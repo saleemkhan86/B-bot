@@ -102,6 +102,32 @@ export class FirecrawlWebsiteCrawler implements WebsiteCrawler {
 
         if (fcRes.ok) {
           const fcData = await fcRes.json();
+          const rawMarkdown = fcData?.data?.markdown ?? fcData?.markdown;
+          const rawHtml = fcData?.data?.html ?? fcData?.html;
+          const metadata = fcData?.data?.metadata ?? fcData?.metadata;
+          console.log('[Crawler] Firecrawl response diagnostics:', {
+            targetUrl,
+            httpOk: fcRes.ok,
+            httpStatus: fcRes.status,
+            httpStatusText: fcRes.statusText,
+            firecrawlRequestId:
+              fcRes.headers.get('x-request-id') ||
+              fcRes.headers.get('x-firecrawl-request-id') ||
+              fcData?.id ||
+              fcData?.jobId ||
+              fcData?.requestId ||
+              fcData?.data?.id ||
+              fcData?.data?.jobId ||
+              fcData?.data?.requestId ||
+              null,
+            success: fcData?.success,
+            markdownExists: typeof rawMarkdown === 'string' && rawMarkdown.length > 0,
+            markdownLength: typeof rawMarkdown === 'string' ? rawMarkdown.length : 0,
+            htmlExists: typeof rawHtml === 'string' && rawHtml.length > 0,
+            htmlLength: typeof rawHtml === 'string' ? rawHtml.length : 0,
+            metadataTitle: typeof metadata?.title === 'string' ? metadata.title : null,
+            metadataStatusCode: metadata?.statusCode ?? null,
+          });
           const markdown: string = (fcData?.data?.markdown || fcData?.markdown || '').trim();
           const html: string = (fcData?.data?.html || fcData?.html || '').trim();
           const title: string = (fcData?.data?.metadata?.title || fcData?.metadata?.title || domain).trim();
