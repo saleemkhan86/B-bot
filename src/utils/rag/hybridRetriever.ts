@@ -1,5 +1,13 @@
 import { createClient } from '@supabase/supabase-js';
-// Embeddings temporarily disabled - using PostgreSQL FTS only
+import { generateEmbedding } from './embeddings';
+
+// Interface for retrieval method tracking
+export interface RetrievalMethod {
+  method: 'VECTOR+FTS' | 'FTS_ONLY' | 'NONE';
+  chunks: number;
+  confidence: number;
+  topTitles: string[];
+}
 
 export interface RetrievedChunk {
   id: string;
@@ -141,7 +149,30 @@ function computeRetrievalConfidence(chunks: RetrievedChunk[], query: string): Re
 }
 
 /**
- * Executes hybrid retrieval using Reciprocal Rank Fusion (RRF) + exact keyword reranking.
+ * Check if any documents have embeddings stored for hybrid search viability.
+ */
+async function checkEmbeddingsExist(db: ReturnType<typeof getAdminDb>, botId: string): Promise<boolean> {
+  try {
+    const { data, error } = await db
+      .from('website_data')
+      .select('id')
+      .eq('bot_id', botId)
+      .not('embedding', 'is', null)
+      .limit(1)
+      .maybeSingle();
+    return !error && !!data;
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * Executes hybrid retrieval with graceful fallback to FTS-only.
+ * 
+ * Strategy:
+ * - IF query embedding exists AND stored document embeddings exist: use hybrid (vector + FTS + RRF)
+ * - ELSE: use FTS-only retrieval
+ * 
  * Enforces strict multi-tenant isolation via filter_bot_id.
  */
 export async function retrieveHybridResult(
@@ -153,6 +184,7 @@ export async function retrieveHybridResult(
 ): Promise<HybridRetrievalResult> {
   const db = getAdminDb();
   const cleanQuery = query.trim();
+  
   if (!cleanQuery) {
     return {
       chunks: [],
@@ -160,10 +192,61 @@ export async function retrieveHybridResult(
     };
   }
 
-  // FTS-only retrieval (embeddings disabled)
-  // Using PostgreSQL full-text search instead of vector similarity
+  const startTime = Date.now();
+  let retrievalMethod: 'VECTOR+FTS' | 'FTS_ONLY' | 'NONE' = 'NONE';
+  
+  // Determine if we can use hybrid search
+  // Check if we have embeddings: either passed in options or check DB
+  const queryEmbedding = options.queryEmbedding ?? null;
+  const hasQueryEmbedding = queryEmbedding && queryEmbedding.length > 0;
+  const hasDocumentEmbeddings = await checkEmbeddingsExist(db, botId);
+  const useHybrid = hasQueryEmbedding && hasDocumentEmbeddings;
 
+  // ─────────────────────────────────────────────────────────────
+  // VECTOR SEARCH (only if hybrid mode is viable)
+  // ─────────────────────────────────────────────────────────────
+  let vectorRanked: RetrievedChunk[] = [];
+  
+  if (useHybrid && mode !== 'fts') {
+    try {
+      const { data: vecDocs } = await db.rpc('match_documents', {
+        query_embedding: queryEmbedding,
+        match_threshold: 0.2,
+        match_count: 30,
+        filter_bot_id: botId,
+      });
+
+      if (vecDocs && vecDocs.length > 0) {
+        vectorRanked = (vecDocs as {
+          id: string;
+          content: string;
+          source_url?: string;
+          page_title?: string;
+          heading?: string;
+          content_type?: string;
+          similarity?: number;
+        }[]).map((doc, idx) => ({
+          id: doc.id,
+          content: doc.content,
+          sourceUrl: doc.source_url || '',
+          pageTitle: doc.page_title || '',
+          heading: doc.heading || '',
+          contentType: doc.content_type || 'general',
+          score: doc.similarity || 0.5,
+          vectorScore: doc.similarity || 0,
+          vectorRank: idx + 1,
+        }));
+      }
+    } catch (e) {
+      console.warn('[HybridRetriever] Vector RPC exception:', e);
+    }
+  }
+
+  // ─────────────────────────────────────────────────────────────
+  // FTS SEARCH (always available)
+  // ─────────────────────────────────────────────────────────────
   let keywordRanked: RetrievedChunk[] = [];
+  
   try {
     const { data: ftsRows, error: ftsError } = await db.rpc('match_documents_fts', {
       query_text: cleanQuery,
@@ -202,28 +285,84 @@ export async function retrieveHybridResult(
     console.warn('[HybridRetriever] FTS RPC exception:', e);
   }
 
-  // Apply title/heading match bonuses
-  const fusedChunks: RetrievedChunk[] = keywordRanked.map((chunk) => {
-    const titleMatch = chunk.pageTitle.toLowerCase().includes(cleanQuery.toLowerCase());
-    const headingMatch = chunk.heading.toLowerCase().includes(cleanQuery.toLowerCase());
-    const exactMatchBonus = Math.min(chunk.exactMatchScore || 0, 3) * 0.001;
-    const matchBonus = (titleMatch ? 0.005 : 0) + (headingMatch ? 0.003 : 0) + exactMatchBonus;
+  // ─────────────────────────────────────────────────────────────
+  // COMBINE RESULTS (Hybrid RRF or FTS-only)
+  // ─────────────────────────────────────────────────────────────
+  let fusedChunks: RetrievedChunk[] = [];
 
-    return {
-      ...chunk,
-      score: chunk.score + matchBonus,
-      titleMatch,
-      headingMatch,
-    };
-  });
+  if (useHybrid && vectorRanked.length > 0 && keywordRanked.length > 0) {
+    // Hybrid mode: combine vector + FTS with Reciprocal Rank Fusion
+    retrievalMethod = 'VECTOR+FTS';
+    const map = new Map<string, RetrievedChunk>();
+
+    for (const vChunk of vectorRanked) {
+      map.set(vChunk.id, {
+        ...vChunk,
+        vectorRank: vChunk.vectorRank,
+        keywordRank: null,
+      });
+    }
+
+    for (const kChunk of keywordRanked) {
+      const existing = map.get(kChunk.id);
+      if (existing) {
+        existing.keywordRank = kChunk.keywordRank;
+      } else {
+        map.set(kChunk.id, {
+          ...kChunk,
+          vectorRank: null,
+          keywordRank: kChunk.keywordRank,
+        });
+      }
+    }
+
+    fusedChunks = Array.from(map.values()).map((chunk) => {
+      const rrfScore = computeRrfScore(chunk.vectorRank, chunk.keywordRank);
+      const titleMatch = chunk.pageTitle.toLowerCase().includes(cleanQuery.toLowerCase());
+      const headingMatch = chunk.heading.toLowerCase().includes(cleanQuery.toLowerCase());
+      const exactMatchBonus = Math.min(chunk.exactMatchScore || 0, 3) * 0.001;
+      const matchBonus = (titleMatch ? 0.005 : 0) + (headingMatch ? 0.003 : 0) + exactMatchBonus;
+
+      return {
+        ...chunk,
+        score: rrfScore + matchBonus,
+        titleMatch,
+        headingMatch,
+      };
+    });
+  } else {
+    // FTS-only mode
+    retrievalMethod = keywordRanked.length > 0 ? 'FTS_ONLY' : 'NONE';
+    fusedChunks = keywordRanked.map((chunk) => {
+      const titleMatch = chunk.pageTitle.toLowerCase().includes(cleanQuery.toLowerCase());
+      const headingMatch = chunk.heading.toLowerCase().includes(cleanQuery.toLowerCase());
+      const exactMatchBonus = Math.min(chunk.exactMatchScore || 0, 3) * 0.001;
+      const matchBonus = (titleMatch ? 0.005 : 0) + (headingMatch ? 0.003 : 0) + exactMatchBonus;
+
+      return {
+        ...chunk,
+        score: chunk.score + matchBonus,
+        titleMatch,
+        headingMatch,
+      };
+    });
+  }
 
   fusedChunks.sort((a, b) => b.score - a.score);
-
   const chunks = fusedChunks.slice(0, candidateLimit);
   const confidence = computeRetrievalConfidence(chunks, cleanQuery);
+
+  // ─────────────────────────────────────────────────────────────
+  // CLEAR RETRIEVAL LOGGING
+  // ─────────────────────────────────────────────────────────────
+  const topTitles = chunks.slice(0, 3).map(c => c.pageTitle).filter(Boolean);
+  const duration = Date.now() - startTime;
+  
   console.log(
-    `[HybridRetriever] FTS-only search retrieved ${chunks.length} chunks; confidence=${confidence.level}`
+    `[Retriever] method=${retrievalMethod} chunks=${chunks.length} confidence=${confidence.level} ` +
+    `topTitles=${topTitles.join(', ') || '(none)'} duration=${duration}ms`
   );
+
   return { chunks, confidence };
 }
 
