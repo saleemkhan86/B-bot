@@ -185,7 +185,15 @@ export async function retrieveHybridResult(
   const db = getAdminDb();
   const cleanQuery = query.trim();
   
+  console.log('[RETRIEVER INIT]', {
+    botId,
+    query: cleanQuery,
+    candidateLimit,
+    mode,
+  });
+  
   if (!cleanQuery) {
+    console.log('[RETRIEVER EMPTY QUERY]', { botId });
     return {
       chunks: [],
       confidence: { level: 'none', reasons: ['empty query'], candidateCount: 0 },
@@ -207,13 +215,24 @@ export async function retrieveHybridResult(
   // ─────────────────────────────────────────────────────────────
   let vectorRanked: RetrievedChunk[] = [];
   
+  console.log('[RETRIEVER HYBRID CHECK]', {
+    hasQueryEmbedding,
+    hasDocumentEmbeddings,
+    useHybrid,
+  });
+  
   if (useHybrid && mode !== 'fts') {
     try {
+      console.log('[VECTOR SEARCH START]', { botId });
       const { data: vecDocs } = await db.rpc('match_documents', {
         query_embedding: queryEmbedding,
         match_threshold: 0.2,
         match_count: 30,
         filter_bot_id: botId,
+      });
+
+      console.log('[VECTOR SEARCH RESULT]', {
+        docsFound: vecDocs?.length ?? 0,
       });
 
       if (vecDocs && vecDocs.length > 0) {
@@ -239,6 +258,10 @@ export async function retrieveHybridResult(
       }
     } catch (e) {
       console.warn('[HybridRetriever] Vector RPC exception:', e);
+      console.log('[VECTOR EXCEPTION]', {
+        botId,
+        error: (e as any)?.message,
+      });
     }
   }
 
@@ -248,14 +271,31 @@ export async function retrieveHybridResult(
   let keywordRanked: RetrievedChunk[] = [];
   
   try {
+    console.log('[RETRIEVER DEBUG FTS]', {
+      botId,
+      query: cleanQuery,
+      mode,
+    });
+
     const { data: ftsRows, error: ftsError } = await db.rpc('match_documents_fts', {
       query_text: cleanQuery,
       match_count: 30,
       filter_bot_id: botId,
     });
 
+    console.log('[FTS RESPONSE]', {
+      rowsFound: ftsRows?.length ?? 0,
+      error: ftsError?.message ?? null,
+    });
+
     if (ftsError) {
       console.warn('[HybridRetriever] FTS RPC error:', ftsError.message);
+      console.log('[FTS ERROR DETAILS]', {
+        botId,
+        query: cleanQuery,
+        errorCode: (ftsError as any)?.code,
+        errorDetails: (ftsError as any)?.details,
+      });
     } else if (ftsRows && ftsRows.length > 0) {
       keywordRanked = (ftsRows as {
         id: string;
@@ -280,9 +320,27 @@ export async function retrieveHybridResult(
         exactMatchScore: row.exact_match_score || 0,
         keywordRank: idx + 1,
       }));
+      console.log('[FTS MAPPED]', {
+        mappedChunks: keywordRanked.length,
+        firstChunk: keywordRanked[0] ? {
+          pageTitle: keywordRanked[0].pageTitle,
+          heading: keywordRanked[0].heading,
+          contentLength: keywordRanked[0].content.length,
+        } : null,
+      });
+    } else if (!ftsError) {
+      console.log('[FTS EMPTY]', {
+        query: cleanQuery,
+        botId,
+      });
     }
   } catch (e) {
     console.warn('[HybridRetriever] FTS RPC exception:', e);
+    console.log('[FTS EXCEPTION]', {
+      botId,
+      query: cleanQuery,
+      error: (e as any)?.message,
+    });
   }
 
   // ─────────────────────────────────────────────────────────────
@@ -351,6 +409,23 @@ export async function retrieveHybridResult(
   fusedChunks.sort((a, b) => b.score - a.score);
   const chunks = fusedChunks.slice(0, candidateLimit);
   const confidence = computeRetrievalConfidence(chunks, cleanQuery);
+
+  // ─────────────────────────────────────────────────────────────
+  // FINAL DEBUG LOGGING
+  // ─────────────────────────────────────────────────────────────
+  if (chunks.length === 0) {
+    console.log('[RETRIEVER DEBUG EMPTY]', {
+      botId,
+      query: cleanQuery,
+      method: retrievalMethod,
+      vectorRankedLength: vectorRanked.length,
+      keywordRankedLength: keywordRanked.length,
+      fusedChunksLength: fusedChunks.length,
+      hasQueryEmbedding,
+      hasDocumentEmbeddings,
+      useHybrid,
+    });
+  }
 
   // ─────────────────────────────────────────────────────────────
   // CLEAR RETRIEVAL LOGGING
