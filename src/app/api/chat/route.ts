@@ -23,16 +23,13 @@ export const dynamic = 'force-dynamic';
 const GROQ_API_URL = 'https://api.groq.com/openai/v1/chat/completions';
 
 // Lead-capture instruction: collect Name, Email, and Reason before escalating.
-// Strict mode — the AI must NEVER fabricate answers; it must always escalate
-// unknown questions to a human via this structured collection flow.
+// Human handoff instructions - ONLY when user explicitly requests human support
 const LEAD_CAPTURE_INSTRUCTION =
-  'If the user asks to speak to a human, asks a question you CANNOT answer from ' +
-  'the provided context, or requests customer support, do NOT fabricate an answer. ' +
-  'Instead respond EXACTLY: ' +
-  '"I don\u2019t have that specific information in my knowledge base right now. ' +
-  'Would you like me to connect you with a human support agent?" ' +
-  'Then politely collect their Full Name, Email Address, and a brief description ' +
-  'of their query or issue so a team member can follow up.';
+  'If the user explicitly requests a human agent, live support, representative, or asks to contact support, ' +
+  'politely respond and collect their Full Name, Email Address, and a brief description of their query. ' +
+  'Never offer human support automatically. ' +
+  'If website context cannot answer the question, respond ONLY: ' +
+  '"I don\u2019t have that specific information in my knowledge base."';
 
 // ── CORS ─────────────────────────────────────────────────────
 const corsHeaders = {
@@ -130,14 +127,14 @@ function keywordScore(chunk: string, queryWords: string[]): number {
 // eslint-disable-next-line @typescript-eslint/no-explicit-any, @typescript-eslint/no-unused-vars
 // ── RAG context retrieval (FTS-only, embeddings disabled) ───
 async function fetchRagContext(supabase: any, botId: string, query: string): Promise<string> {
-  const MAX_CONTEXT_CHARS = 3000;
+  const MAX_CONTEXT_CHARS = 12000;
 
   try {
     // Use PostgreSQL FTS via match_documents_fts RPC
     try {
       const { data: docs, error } = await supabase.rpc('match_documents_fts', {
         query_text: query,
-        match_count: 10,
+        match_count: 15,
         filter_bot_id: botId,
       });
 
@@ -181,7 +178,7 @@ async function fetchRagContext(supabase: any, botId: string, query: string): Pro
         .split(/\W+/)
         .filter((w) => w.length > 2);
 
-      type ChunkRecord = { content?: string; url?: string; title?: string };
+      type ChunkRecord = { content?: string; url?: string; title?: string; heading?: string; page_title?: string; content_type?: string };
       const scored = (chunks as ChunkRecord[])
         .map((row) => ({
           text: (row.content ?? '').trim(),
@@ -556,8 +553,8 @@ export async function POST(req: NextRequest) {
         };
       } else {
         searchTargetQuery = await rewriteQuery(trimmed, history);
-        // Retrieve up to 12 chunks (increased from 10) for better context coverage
-        const retrievalResult = await retrieveHybridResult(bot_id, searchTargetQuery, 12, 'fts');
+        // Use hybrid retriever (default mode) for semantic matching
+        const retrievalResult = await retrieveHybridResult(bot_id, searchTargetQuery, 12);
         retrievedChunks = retrievalResult.chunks;
         retrievalConfidence = retrievalResult.confidence;
       }
@@ -589,7 +586,7 @@ export async function POST(req: NextRequest) {
       console.log(`[CONTEXT END] ${ragContext.length} chars\n`);
     }
 
-    if (retrievalConfidence.level === 'none') {
+    if (retrievedChunks.length === 0) {
       const fallbackReply = `I don't have that specific information in my knowledge base.`;
       const replyTime = new Date().toISOString();
       const botMessageId = crypto.randomUUID();
@@ -677,8 +674,23 @@ export async function POST(req: NextRequest) {
         typeof m.content === 'string' && m.content.trim().length > 0
     );
 
+    // Debug logging before Groq API call
+    console.log('\n[FINAL SYSTEM PROMPT]');
+    console.log('─'.repeat(80));
+    console.log(systemPrompt);
+    console.log('─'.repeat(80));
+    console.log('\n[FINAL USER QUERY]');
+    console.log(trimmed);
+    
     // Diagnostic payload log — visible in server / Netlify function logs
     console.log('GROQ PAYLOAD:', JSON.stringify({ model: activeModel, message_count: groqMessages.length }, null, 2));
+    
+    // Debug logging for final prompt context
+    console.log('\n[CHAT CONTEXT]');
+    console.log('─'.repeat(80));
+    console.log(groqMessages.find(m => m.role === 'system')?.content || 'No system prompt');
+    console.log('─'.repeat(80));
+    console.log('[CONTEXT LENGTH]', groqMessages.find(m => m.role === 'system')?.content?.length || 0);
 
     let botReply = '';
     try {
@@ -736,7 +748,7 @@ export async function POST(req: NextRequest) {
         question: searchTargetQuery,
         answer: initialSourceIntegrity.cleanedAnswer,
         context: ragContext,
-        fallbackResponse: `${customFallback} Would you like me to connect you with a human support agent?`,
+        fallbackResponse: "I don't have that specific information in my knowledge base.",
         retrievalConfidence,
         sourceIntegrityValid: initialSourceIntegrity.valid,
         unsupportedUrls: initialSourceIntegrity.unsupportedUrls,
