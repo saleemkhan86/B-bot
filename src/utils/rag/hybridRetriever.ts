@@ -1,9 +1,10 @@
 import { createClient } from '@supabase/supabase-js';
-import { generateEmbedding } from './embeddings';
+import { generateEmbedding, isEmbeddingProviderConfigured } from './embeddings';
+import { preprocessQuery, ProcessedQuery } from './queryExpansion';
 
 // Interface for retrieval method tracking
 export interface RetrievalMethod {
-  method: 'VECTOR+FTS' | 'FTS_ONLY' | 'NONE';
+  method: 'VECTOR+FTS' | 'FTS_ONLY' | 'KEYWORD_SCAN' | 'NONE';
   chunks: number;
   confidence: number;
   topTitles: string[];
@@ -67,24 +68,22 @@ export function computeRrfScore(vectorRank: number | null | undefined, keywordRa
   return score;
 }
 
-function queryTerms(query: string): string[] {
-  return Array.from(
-    new Set(
-      query
-        .toLowerCase()
-        .split(/\W+/)
-        .map((w) => w.trim())
-        .filter((w) => w.length > 2)
-    )
-  );
-}
-
 function countTermMatches(text: string, terms: string[]): number {
   const lower = text.toLowerCase();
   return terms.reduce((count, term) => count + (lower.includes(term) ? 1 : 0), 0);
 }
 
-function computeRetrievalConfidence(chunks: RetrievedChunk[], query: string): RetrievalConfidence {
+/**
+ * Fraction of meaningful query terms present in a title/heading.
+ * Token-overlap based: "how much does it cost" no longer requires the
+ * literal question string to appear in a heading to count as a match.
+ */
+function termOverlapRatio(text: string, terms: string[]): number {
+  if (!text || terms.length === 0) return 0;
+  return countTermMatches(text, terms) / terms.length;
+}
+
+function computeRetrievalConfidence(chunks: RetrievedChunk[], processed: ProcessedQuery): RetrievalConfidence {
   if (chunks.length === 0) {
     return {
       level: 'none',
@@ -95,7 +94,7 @@ function computeRetrievalConfidence(chunks: RetrievedChunk[], query: string): Re
 
   const reasons: string[] = [];
   const top = chunks[0];
-  const terms = queryTerms(query);
+  const terms = processed.terms;
   const distinctSources = new Set(chunks.map((c) => c.sourceUrl || c.canonicalUrl).filter(Boolean)).size;
   const overlapHits = chunks.filter((c) => c.vectorRank && c.keywordRank).length;
   const topTermMatches = countTermMatches(
@@ -166,34 +165,96 @@ async function checkEmbeddingsExist(db: ReturnType<typeof getAdminDb>, botId: st
   }
 }
 
+interface DbChunkRow {
+  id: string;
+  content: string;
+  source_url?: string | null;
+  canonical_url?: string | null;
+  page_title?: string | null;
+  heading?: string | null;
+  content_type?: string | null;
+}
+
+function mapRowToChunk(row: DbChunkRow): RetrievedChunk {
+  return {
+    id: row.id,
+    content: row.content,
+    sourceUrl: row.source_url || '',
+    canonicalUrl: row.canonical_url || undefined,
+    pageTitle: row.page_title || '',
+    heading: row.heading || '',
+    contentType: row.content_type || 'general',
+    score: 0,
+  };
+}
+
 /**
- * Executes hybrid retrieval with graceful fallback to FTS-only.
- * 
- * Strategy:
- * - IF query embedding exists AND stored document embeddings exist: use hybrid (vector + FTS + RRF)
- * - ELSE: use FTS-only retrieval
- * 
- * Enforces strict multi-tenant isolation via filter_bot_id.
+ * Last-resort keyword fallback when the FTS RPC surfaces nothing (e.g. every
+ * term is outside the tsvector lexicon). Table scan scoped STRICTLY to the
+ * bot, scored in JS by term coverage — original terms weighted 2x synonyms.
+ */
+async function keywordFallbackScan(
+  db: ReturnType<typeof getAdminDb>,
+  botId: string,
+  processed: ProcessedQuery
+): Promise<RetrievedChunk[]> {
+  const { data: rows, error } = await db
+    .from('website_data')
+    .select('id, content, source_url, canonical_url, page_title, heading, content_type')
+    .eq('bot_id', botId)
+    .limit(200);
+
+  if (error || !rows || rows.length === 0) {
+    if (error) console.warn('[HybridRetriever] Keyword fallback scan error:', error.message);
+    return [];
+  }
+
+  const originalSet = new Set(processed.terms);
+  const synonyms = processed.expandedTerms.filter((t) => !originalSet.has(t));
+
+  const scored = rows
+    .map((row) => {
+      const haystack = `${row.page_title || ''} ${row.heading || ''} ${row.content || ''}`.toLowerCase();
+      const originalHits = countTermMatches(haystack, processed.terms);
+      const synonymHits = countTermMatches(haystack, synonyms);
+      return { row, originalHits, synonymHits, score: 2 * originalHits + synonymHits };
+    })
+    .filter((s) => s.score > 0)
+    .sort((a, b) => b.score - a.score)
+    .slice(0, 30);
+
+  return scored.map((s, idx) => ({
+    ...mapRowToChunk(s.row),
+    score: s.score,
+    ftsScore: 0,
+    exactMatchScore: s.originalHits,
+    keywordRank: idx + 1,
+  }));
+}
+
+/**
+ * Executes hybrid retrieval with graceful fallback chain:
+ *   vector+FTS (RRF) → FTS-only → keyword scan.
+ *
+ * Query preprocessing (stopword stripping, synonym expansion, content-type
+ * intent) feeds the FTS RPC; the user's ORIGINAL phrasing is embedded for
+ * vector search and used as the strict-match text.
+ *
+ * Enforces strict multi-tenant isolation: every code path filters by bot_id
+ * and the RPCs themselves reject a missing filter_bot_id.
  */
 export async function retrieveHybridResult(
   botId: string,
   query: string,
   candidateLimit = 10,
-  mode: 'hybrid' | 'vector' | 'fts' = 'fts',
+  mode: 'hybrid' | 'vector' | 'fts' = 'hybrid',
   options: HybridRetrievalOptions = {}
 ): Promise<HybridRetrievalResult> {
   const db = getAdminDb();
-  const cleanQuery = query.trim();
-  
-  console.log('[RETRIEVER INIT]', {
-    botId,
-    query: cleanQuery,
-    candidateLimit,
-    mode,
-  });
-  
+  const processed = preprocessQuery(query);
+  const cleanQuery = processed.original;
+
   if (!cleanQuery) {
-    console.log('[RETRIEVER EMPTY QUERY]', { botId });
     return {
       chunks: [],
       confidence: { level: 'none', reasons: ['empty query'], candidateCount: 0 },
@@ -201,29 +262,24 @@ export async function retrieveHybridResult(
   }
 
   const startTime = Date.now();
-  let retrievalMethod: 'VECTOR+FTS' | 'FTS_ONLY' | 'NONE' = 'NONE';
-  
-  // Determine if we can use hybrid search
-  // Check if we have embeddings: either passed in options or check DB
-  const queryEmbedding = options.queryEmbedding ?? null;
-  const hasQueryEmbedding = queryEmbedding && queryEmbedding.length > 0;
-  const hasDocumentEmbeddings = await checkEmbeddingsExist(db, botId);
+  let retrievalMethod: RetrievalMethod['method'] = 'NONE';
+
+  // ── Query embedding: caller-provided or generated when a provider is on ──
+  let queryEmbedding = options.queryEmbedding ?? null;
+  if (!queryEmbedding && mode !== 'fts' && isEmbeddingProviderConfigured()) {
+    queryEmbedding = await generateEmbedding(cleanQuery);
+  }
+  const hasQueryEmbedding = Boolean(queryEmbedding && queryEmbedding.length > 0);
+  const hasDocumentEmbeddings = hasQueryEmbedding ? await checkEmbeddingsExist(db, botId) : false;
   const useHybrid = hasQueryEmbedding && hasDocumentEmbeddings;
 
   // ─────────────────────────────────────────────────────────────
-  // VECTOR SEARCH (only if hybrid mode is viable)
+  // VECTOR SEARCH (only when hybrid is viable)
   // ─────────────────────────────────────────────────────────────
   let vectorRanked: RetrievedChunk[] = [];
-  
-  console.log('[RETRIEVER HYBRID CHECK]', {
-    hasQueryEmbedding,
-    hasDocumentEmbeddings,
-    useHybrid,
-  });
-  
+
   if (useHybrid && mode !== 'fts') {
     try {
-      console.log('[VECTOR SEARCH START]', { botId });
       const { data: vecDocs } = await db.rpc('match_documents', {
         query_embedding: queryEmbedding,
         match_threshold: 0.2,
@@ -231,26 +287,18 @@ export async function retrieveHybridResult(
         filter_bot_id: botId,
       });
 
-      console.log('[VECTOR SEARCH RESULT]', {
-        docsFound: vecDocs?.length ?? 0,
-      });
-
       if (vecDocs && vecDocs.length > 0) {
         vectorRanked = (vecDocs as {
           id: string;
           content: string;
-          source_url?: string;
-          page_title?: string;
-          heading?: string;
-          content_type?: string;
+          source_url?: string | null;
+          canonical_url?: string | null;
+          page_title?: string | null;
+          heading?: string | null;
+          content_type?: string | null;
           similarity?: number;
         }[]).map((doc, idx) => ({
-          id: doc.id,
-          content: doc.content,
-          sourceUrl: doc.source_url || '',
-          pageTitle: doc.page_title || '',
-          heading: doc.heading || '',
-          contentType: doc.content_type || 'general',
+          ...mapRowToChunk(doc as DbChunkRow),
           score: doc.similarity || 0.5,
           vectorScore: doc.similarity || 0,
           vectorRank: idx + 1,
@@ -258,94 +306,82 @@ export async function retrieveHybridResult(
       }
     } catch (e) {
       console.warn('[HybridRetriever] Vector RPC exception:', e);
-      console.log('[VECTOR EXCEPTION]', {
-        botId,
-        error: (e as any)?.message,
-      });
     }
   }
 
   // ─────────────────────────────────────────────────────────────
-  // FTS SEARCH (always available)
+  // FTS SEARCH (always attempted) + keyword scan fallback
   // ─────────────────────────────────────────────────────────────
   let keywordRanked: RetrievedChunk[] = [];
-  
-  try {
-    console.log('[RETRIEVER DEBUG FTS]', {
-      botId,
-      query: cleanQuery,
-      mode,
-    });
+  let usedKeywordFallback = false;
 
-    const { data: ftsRows, error: ftsError } = await db.rpc('match_documents_fts', {
-      query_text: cleanQuery,
+  try {
+    const ftsParams: Record<string, unknown> = {
+      query_text: processed.searchQuery,
+      strict_text: cleanQuery,
       match_count: 30,
       filter_bot_id: botId,
-    });
+    };
+    if (processed.contentTypeBoost) {
+      ftsParams.boost_content_type = processed.contentTypeBoost;
+    }
 
-    console.log('[FTS RESPONSE]', {
-      rowsFound: ftsRows?.length ?? 0,
-      error: ftsError?.message ?? null,
-    });
+    const { data: ftsRows, error: ftsError } = await db.rpc('match_documents_fts', ftsParams);
 
     if (ftsError) {
       console.warn('[HybridRetriever] FTS RPC error:', ftsError.message);
-      console.log('[FTS ERROR DETAILS]', {
-        botId,
-        query: cleanQuery,
-        errorCode: (ftsError as any)?.code,
-        errorDetails: (ftsError as any)?.details,
-      });
     } else if (ftsRows && ftsRows.length > 0) {
       keywordRanked = (ftsRows as {
         id: string;
         content: string;
-        source_url?: string;
-        canonical_url?: string;
-        page_title?: string;
-        heading?: string;
-        content_type?: string;
+        source_url?: string | null;
+        canonical_url?: string | null;
+        page_title?: string | null;
+        heading?: string | null;
+        content_type?: string | null;
         fts_rank?: number;
         exact_match_score?: number;
       }[]).map((row, idx) => ({
-        id: row.id,
-        content: row.content,
-        sourceUrl: row.source_url || '',
-        canonicalUrl: row.canonical_url || undefined,
-        pageTitle: row.page_title || '',
-        heading: row.heading || '',
-        contentType: row.content_type || 'general',
-        score: (row.fts_rank || 0) + (row.exact_match_score || 0),
+        ...mapRowToChunk(row),
+        // exact_match_score is the RPC's combined relevance (coverage +
+        // strict bonus + content-type boost + weighted density).
+        score: row.exact_match_score || 0,
         ftsScore: row.fts_rank || 0,
         exactMatchScore: row.exact_match_score || 0,
         keywordRank: idx + 1,
       }));
-      console.log('[FTS MAPPED]', {
-        mappedChunks: keywordRanked.length,
-        firstChunk: keywordRanked[0] ? {
-          pageTitle: keywordRanked[0].pageTitle,
-          heading: keywordRanked[0].heading,
-          contentLength: keywordRanked[0].content.length,
-        } : null,
-      });
-    } else if (!ftsError) {
-      console.log('[FTS EMPTY]', {
-        query: cleanQuery,
-        botId,
-      });
     }
   } catch (e) {
     console.warn('[HybridRetriever] FTS RPC exception:', e);
-    console.log('[FTS EXCEPTION]', {
-      botId,
-      query: cleanQuery,
-      error: (e as any)?.message,
-    });
+  }
+
+  if (keywordRanked.length === 0) {
+    keywordRanked = await keywordFallbackScan(db, botId, processed);
+    usedKeywordFallback = keywordRanked.length > 0;
+    if (usedKeywordFallback) {
+      console.log('[HybridRetriever] FTS empty — keyword scan fallback used', {
+        botId,
+        chunks: keywordRanked.length,
+      });
+    }
   }
 
   // ─────────────────────────────────────────────────────────────
-  // COMBINE RESULTS (Hybrid RRF or FTS-only)
+  // COMBINE RESULTS (Hybrid RRF or lexical-only)
   // ─────────────────────────────────────────────────────────────
+  const terms = processed.terms;
+  const applyLexicalSignals = (chunk: RetrievedChunk, baseScore: number, bonusScale: number): RetrievedChunk => {
+    const titleMatch = termOverlapRatio(chunk.pageTitle, terms) >= 0.5;
+    const headingMatch = termOverlapRatio(chunk.heading, terms) >= 0.5;
+    const matchBonus = (titleMatch ? 1.0 : 0) + (headingMatch ? 0.6 : 0);
+    return {
+      ...chunk,
+      score: baseScore + matchBonus * bonusScale,
+      titleMatch,
+      headingMatch,
+    };
+  };
+
   let fusedChunks: RetrievedChunk[] = [];
 
   if (useHybrid && vectorRanked.length > 0 && keywordRanked.length > 0) {
@@ -354,11 +390,7 @@ export async function retrieveHybridResult(
     const map = new Map<string, RetrievedChunk>();
 
     for (const vChunk of vectorRanked) {
-      map.set(vChunk.id, {
-        ...vChunk,
-        vectorRank: vChunk.vectorRank,
-        keywordRank: null,
-      });
+      map.set(vChunk.id, { ...vChunk, keywordRank: null });
     }
 
     for (const kChunk of keywordRanked) {
@@ -366,77 +398,45 @@ export async function retrieveHybridResult(
       if (existing) {
         existing.keywordRank = kChunk.keywordRank;
       } else {
-        map.set(kChunk.id, {
-          ...kChunk,
-          vectorRank: null,
-          keywordRank: kChunk.keywordRank,
-        });
+        map.set(kChunk.id, { ...kChunk, vectorRank: null });
       }
     }
 
-    fusedChunks = Array.from(map.values()).map((chunk) => {
-      const rrfScore = computeRrfScore(chunk.vectorRank, chunk.keywordRank);
-      const titleMatch = chunk.pageTitle.toLowerCase().includes(cleanQuery.toLowerCase());
-      const headingMatch = chunk.heading.toLowerCase().includes(cleanQuery.toLowerCase());
-      const exactMatchBonus = Math.min(chunk.exactMatchScore || 0, 3) * 0.001;
-      const matchBonus = (titleMatch ? 0.005 : 0) + (headingMatch ? 0.003 : 0) + exactMatchBonus;
-
-      return {
-        ...chunk,
-        score: rrfScore + matchBonus,
-        titleMatch,
-        headingMatch,
-      };
-    });
-  } else {
-    // FTS-only mode
-    retrievalMethod = keywordRanked.length > 0 ? 'FTS_ONLY' : 'NONE';
-    fusedChunks = keywordRanked.map((chunk) => {
-      const titleMatch = chunk.pageTitle.toLowerCase().includes(cleanQuery.toLowerCase());
-      const headingMatch = chunk.heading.toLowerCase().includes(cleanQuery.toLowerCase());
-      const exactMatchBonus = Math.min(chunk.exactMatchScore || 0, 3) * 0.001;
-      const matchBonus = (titleMatch ? 0.005 : 0) + (headingMatch ? 0.003 : 0) + exactMatchBonus;
-
-      return {
-        ...chunk,
-        score: chunk.score + matchBonus,
-        titleMatch,
-        headingMatch,
-      };
-    });
+    // RRF scores live around ~0.017, so bonusScale shrinks the lexical
+    // signals to a tie-breaking nudge in hybrid mode.
+    fusedChunks = Array.from(map.values()).map((chunk) =>
+      applyLexicalSignals(chunk, computeRrfScore(chunk.vectorRank, chunk.keywordRank), 0.005)
+    );
+  } else if (keywordRanked.length > 0) {
+    // Lexical-only mode (FTS or keyword scan) — RPC/scan score dominates,
+    // lexical signals act as meaningful boosts.
+    retrievalMethod = usedKeywordFallback ? 'KEYWORD_SCAN' : 'FTS_ONLY';
+    fusedChunks = keywordRanked.map((chunk) => applyLexicalSignals(chunk, chunk.score, 1.0));
   }
 
   fusedChunks.sort((a, b) => b.score - a.score);
   const chunks = fusedChunks.slice(0, candidateLimit);
-  const confidence = computeRetrievalConfidence(chunks, cleanQuery);
+  const confidence = computeRetrievalConfidence(chunks, processed);
 
-  // ─────────────────────────────────────────────────────────────
-  // FINAL DEBUG LOGGING
-  // ─────────────────────────────────────────────────────────────
-  if (chunks.length === 0) {
-    console.log('[RETRIEVER DEBUG EMPTY]', {
-      botId,
-      query: cleanQuery,
-      method: retrievalMethod,
-      vectorRankedLength: vectorRanked.length,
-      keywordRankedLength: keywordRanked.length,
-      fusedChunksLength: fusedChunks.length,
-      hasQueryEmbedding,
-      hasDocumentEmbeddings,
-      useHybrid,
-    });
-  }
-
-  // ─────────────────────────────────────────────────────────────
-  // CLEAR RETRIEVAL LOGGING
-  // ─────────────────────────────────────────────────────────────
-  const topTitles = chunks.slice(0, 3).map(c => c.pageTitle).filter(Boolean);
+  const topTitles = chunks.slice(0, 3).map((c) => c.pageTitle).filter(Boolean);
   const duration = Date.now() - startTime;
-  
+
   console.log(
     `[Retriever] method=${retrievalMethod} chunks=${chunks.length} confidence=${confidence.level} ` +
     `topTitles=${topTitles.join(', ') || '(none)'} duration=${duration}ms`
   );
+
+  if (chunks.length === 0) {
+    console.log('[RETRIEVER DEBUG EMPTY]', {
+      botId,
+      query: cleanQuery,
+      searchQuery: processed.searchQuery,
+      method: retrievalMethod,
+      vectorRankedLength: vectorRanked.length,
+      keywordRankedLength: keywordRanked.length,
+      useHybrid,
+    });
+  }
 
   return { chunks, confidence };
 }

@@ -21,6 +21,10 @@ export interface WebsiteCrawler {
   crawl(options: CrawlOptions): Promise<CrawlResult>;
 }
 
+// Tracking parameters never change page content — stripping them makes
+// /pricing, /pricing/, /pricing?utm_source=x one deduplicated page.
+const TRACKING_PARAMS = /^(utm_.+|fbclid|gclid|msclkid|mc_eid|mc_cid|igshid|_ga|_gl|ref|ref_src|source)$/i;
+
 export function normalizeUrl(url: string, origin: string): string | null {
   try {
     const parsed = new URL(url, origin);
@@ -32,6 +36,16 @@ export function normalizeUrl(url: string, origin: string): string | null {
 
     parsed.hash = '';
 
+    const keysToRemove: string[] = [];
+    parsed.searchParams.forEach((_value, key) => {
+      if (TRACKING_PARAMS.test(key)) keysToRemove.push(key);
+    });
+    for (const key of keysToRemove) parsed.searchParams.delete(key);
+
+    if (parsed.pathname !== '/') {
+      parsed.pathname = parsed.pathname.replace(/\/+$/, '');
+    }
+
     if (/\.(png|jpe?g|gif|svg|ico|css|js|pdf|zip|tar|gz|mp4|mp3|woff2?)$/i.test(parsed.pathname)) {
       return null;
     }
@@ -40,6 +54,30 @@ export function normalizeUrl(url: string, origin: string): string | null {
   } catch {
     return null;
   }
+}
+
+/**
+ * High-value page patterns (generic across customer sites). Positive scores
+ * pull pricing/docs/help pages to the front of the crawl queue so they are
+ * captured within the maxPages budget instead of being crowded out by blogs.
+ */
+function urlPriority(url: string): number {
+  let score = 0;
+  let path: string;
+  try {
+    path = new URL(url).pathname.toLowerCase();
+  } catch {
+    return 0;
+  }
+
+  if (/^\/(pricing|plans|pricing-plans|price)(\/|$)/.test(path)) score += 100;
+  else if (/^\/(docs?|documentation|help|support|faq|questions|answers|guides?)(\/|$)/.test(path)) score += 80;
+  else if (/^\/(about|contact|company|team)(\/|$)/.test(path)) score += 60;
+  else if (/^\/(features?|products?|services|solutions)(\/|$)/.test(path)) score += 50;
+  else if (/^\/(blog|news|articles|press|category|categories|tag|tags|author|authors)(\/|$)/.test(path)) score -= 40;
+  else if (/\/20\d{2}(\/|$)/.test(path)) score -= 20;
+
+  return score;
 }
 
 function extractLinks(htmlOrMarkdown: string, baseUrl: string): string[] {
@@ -59,6 +97,54 @@ function extractLinks(htmlOrMarkdown: string, baseUrl: string): string[] {
   return Array.from(new Set(links));
 }
 
+// Per-page Firecrawl rescue for JS-heavy pages where native fetch returns an
+// empty shell. Capped so the synchronous scrape route stays within the
+// Netlify function timeout; only runs while the crawl is still on schedule.
+const FIRECRAWL_FALLBACK_LIMIT = 2;
+const FIRECRAWL_FALLBACK_TIMEOUT_MS = 10_000;
+const FIRECRAWL_FALLBACK_ELIGIBLE_UNTIL_MS = 15_000;
+const MIN_NATIVE_CONTENT = 50;
+
+async function firecrawlFallbackScrape(url: string, firecrawlKey: string): Promise<ExtractedPageContent | null> {
+  try {
+    const res = await fetch('https://api.firecrawl.dev/v1/scrape', {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        Authorization: `Bearer ${firecrawlKey}`,
+      },
+      body: JSON.stringify({
+        url,
+        formats: ['markdown'],
+        onlyMainContent: true,
+      }),
+      signal: AbortSignal.timeout(FIRECRAWL_FALLBACK_TIMEOUT_MS),
+    });
+
+    if (!res.ok) return null;
+
+    const data = await res.json();
+    const markdown: string = (data?.data?.markdown || data?.markdown || '').trim();
+    if (markdown.length < MIN_NATIVE_CONTENT) return null;
+
+    const metadata = data?.data?.metadata || data?.metadata || {};
+
+    return {
+      url,
+      canonicalUrl: url,
+      title: (metadata?.title || url).trim(),
+      description: (metadata?.description || '').trim(),
+      markdown,
+      headings: [],
+      links: extractLinks(markdown, url),
+      contentType: classifyContentType(url, markdown),
+      contentHash: computeHash(markdown),
+    };
+  } catch {
+    return null;
+  }
+}
+
 export class FirecrawlWebsiteCrawler implements WebsiteCrawler {
   async crawl(options: CrawlOptions): Promise<CrawlResult> {
     let targetUrl = options.startingUrl.trim();
@@ -71,6 +157,8 @@ export class FirecrawlWebsiteCrawler implements WebsiteCrawler {
     const maxPages = options.maxPages || 15;
     const maxDepth = options.maxDepth || 2;
     const firecrawlKey = process.env.FIRECRAWL_API_KEY;
+    const crawlStart = Date.now();
+    let firecrawlFallbacksUsed = 0;
 
     const result: CrawlResult = {
       startingUrl: targetUrl,
@@ -170,16 +258,20 @@ export class FirecrawlWebsiteCrawler implements WebsiteCrawler {
     }
 
     // ── Strategy B: Native Cheerio Crawler (Sitemap + Recursive Links) ──
-    const queue: { url: string; depth: number }[] = [{ url: targetUrl, depth: 0 }];
+    const startUrl = normalizeUrl(targetUrl, targetUrl) || targetUrl;
+    const queue: { url: string; depth: number; priority: number }[] = [];
     const visited = new Set<string>();
 
+    const enqueue = (rawUrl: string, depth: number) => {
+      const norm = normalizeUrl(rawUrl, targetUrl);
+      if (!norm || visited.has(norm) || queue.some((q) => q.url === norm)) return;
+      queue.push({ url: norm, depth, priority: urlPriority(norm) });
+    };
+
     if (result.pages.length > 0) {
-      visited.add(targetUrl);
+      visited.add(startUrl);
       for (const link of result.pages[0].links) {
-        const norm = normalizeUrl(link, targetUrl);
-        if (norm && !visited.has(norm)) {
-          queue.push({ url: norm, depth: 1 });
-        }
+        enqueue(link, 1);
       }
     }
 
@@ -191,10 +283,7 @@ export class FirecrawlWebsiteCrawler implements WebsiteCrawler {
         const xml = await smRes.text();
         const locMatches = [...xml.matchAll(/<loc>([^<]+)<\/loc>/gi)];
         for (const match of locMatches) {
-          const norm = normalizeUrl(match[1].trim(), targetUrl);
-          if (norm && !visited.has(norm)) {
-            queue.push({ url: norm, depth: 1 });
-          }
+          enqueue(match[1].trim(), 1);
         }
         console.log(`[Crawler] Sitemap discovered ${locMatches.length} URLs`);
       }
@@ -202,11 +291,14 @@ export class FirecrawlWebsiteCrawler implements WebsiteCrawler {
       // Optional
     }
 
-    result.pagesDiscovered = queue.length;
+    result.pagesDiscovered = queue.length + result.pages.length;
 
     while (queue.length > 0 && result.pagesCrawled < maxPages) {
+      // Highest-priority page first: pricing/docs/help pages are captured
+      // within the maxPages budget instead of losing the race to blog posts.
+      queue.sort((a, b) => b.priority - a.priority || a.depth - b.depth);
       const item = queue.shift()!;
-      if (visited.has(item.url) || item.depth > maxDepth) continue;
+      if (item.depth > maxDepth) continue;
 
       visited.add(item.url);
 
@@ -232,7 +324,22 @@ export class FirecrawlWebsiteCrawler implements WebsiteCrawler {
         }
 
         const html = await res.text();
-        const extracted = extractMainContent(html, item.url);
+        let extracted = extractMainContent(html, item.url);
+
+        // JS-heavy pages return an empty shell to native fetch — rescue them
+        // with a Firecrawl (headless browser) scrape while budget allows.
+        if (extracted.markdown.length < MIN_NATIVE_CONTENT &&
+            firecrawlKey &&
+            firecrawlFallbacksUsed < FIRECRAWL_FALLBACK_LIMIT &&
+            Date.now() - crawlStart < FIRECRAWL_FALLBACK_ELIGIBLE_UNTIL_MS) {
+          firecrawlFallbacksUsed++;
+          console.log(`[Crawler] Thin extraction (${extracted.markdown.length} chars) — trying Firecrawl fallback for ${item.url}`);
+          const rescued = await firecrawlFallbackScrape(item.url, firecrawlKey);
+          if (rescued) {
+            console.log(`[Crawler] Firecrawl fallback rescued ${item.url} (${rescued.markdown.length} chars)`);
+            extracted = rescued;
+          }
+        }
 
         if (extracted.markdown.length > 20) {
           result.pages.push(extracted);
@@ -240,10 +347,7 @@ export class FirecrawlWebsiteCrawler implements WebsiteCrawler {
 
           if (item.depth < maxDepth) {
             for (const link of extracted.links) {
-              const norm = normalizeUrl(link, targetUrl);
-              if (norm && !visited.has(norm)) {
-                queue.push({ url: norm, depth: item.depth + 1 });
-              }
+              enqueue(link, item.depth + 1);
             }
           }
         } else {

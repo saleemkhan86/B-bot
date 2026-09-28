@@ -2,7 +2,7 @@ import { createClient } from '@supabase/supabase-js';
 import { crawlWebsite } from './crawler';
 import { normalizeDocument } from './normalizer';
 import { chunkDocument, SemanticChunk } from './chunker';
-import { generateBatchEmbeddings } from './embeddings';
+import { generateBatchEmbeddings, isEmbeddingProviderConfigured } from './embeddings';
 
 function getAdminDb() {
   const url = process.env.NEXT_PUBLIC_SUPABASE_URL;
@@ -68,6 +68,41 @@ export async function updateJobStatus(
   } catch (err) {
     console.warn(`[Ingestion] Could not update job ${jobId} status:`, err);
   }
+}
+
+/**
+ * Backfills embeddings for an unchanged page whose chunks were stored before
+ * an embedding provider was configured (differential sync would otherwise
+ * skip them forever, leaving vector search permanently disabled for them).
+ */
+async function backfillEmbeddingsForPage(
+  db: ReturnType<typeof getAdminDb>,
+  botId: string,
+  sourceUrl: string
+): Promise<void> {
+  const { data: rows, error } = await db
+    .from('website_data')
+    .select('id, content')
+    .eq('bot_id', botId)
+    .eq('source_url', sourceUrl)
+    .is('embedding', null);
+
+  if (error || !rows || rows.length === 0) return;
+
+  const embeddings = await generateBatchEmbeddings(rows.map((r) => r.content));
+
+  let updated = 0;
+  for (let i = 0; i < rows.length; i++) {
+    if (embeddings[i]) {
+      const { error: updateErr } = await db
+        .from('website_data')
+        .update({ embedding: embeddings[i] })
+        .eq('id', rows[i].id);
+      if (!updateErr) updated++;
+    }
+  }
+
+  console.log(`[Pipeline] Embedding backfill for ${sourceUrl}: ${updated}/${rows.length} chunks`);
 }
 
 /**
@@ -145,14 +180,20 @@ export async function runIngestionPipeline(
 
       if (existingRows && existingRows.length > 0 && existingRows[0].content_hash === page.contentHash) {
         console.log(`[Pipeline] Differential sync: skipping unchanged page ${page.url}`);
+        if (isEmbeddingProviderConfigured()) {
+          await backfillEmbeddingsForPage(db, botId, page.url);
+        }
         continue;
       }
 
-      // If page updated or new, clear stale chunks for this page
-      await db.from('website_data').delete().eq('bot_id', botId).eq('source_url', page.url);
-
       const normalized = normalizeDocument(page);
       const chunks: SemanticChunk[] = chunkDocument(normalized);
+
+      // Chunk BEFORE deleting: only clear stale rows when the new version
+      // actually produced replacements (never delete into an empty page).
+      if (chunks.length > 0) {
+        await db.from('website_data').delete().eq('bot_id', botId).eq('source_url', page.url);
+      }
 
       for (const chunk of chunks) {
         totalChars += chunk.content.length;

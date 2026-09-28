@@ -40,7 +40,12 @@ export function normalizeDocument(page: ExtractedPageContent, sourceId = ''): In
     .filter(Boolean)
     .join('\n');
 
-  const normalizedMarkdown = `${headerBlock}\n\n# ${page.title}\n\n${page.markdown}`;
+  // Only synthesize an H1 when the page has no top-level heading, otherwise
+  // chunks repeat the document title next to the page's own "# <title>".
+  const hasH1 = /^#\s+\S/m.test(page.markdown);
+  const normalizedMarkdown = hasH1
+    ? `${headerBlock}\n\n${page.markdown}`
+    : `${headerBlock}\n\n# ${page.title}\n\n${page.markdown}`;
 
   return {
     sourceId: sourceId || page.contentHash,

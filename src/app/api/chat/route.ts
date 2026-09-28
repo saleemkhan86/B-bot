@@ -96,115 +96,6 @@ function isRateLimited(sid: string): boolean {
   return false;
 }
 
-// ── Embedding helper (temporarily disabled) ─────────────────
-// Using PostgreSQL FTS instead of vector embeddings
-
-// ── Extract readable text from a website_data / RAG row ─────
-function rowText(row: Record<string, unknown>): string {
-  return String(
-    row.content ?? row.text ?? row.raw_text ?? row.scraped_content ?? row.data ?? ''
-  ).trim();
-}
-
-// ── Keyword similarity scorer ────────────────────────────────
-// Scores a chunk by counting how many unique query words appear in it.
-// Used as a lightweight relevance filter when pgvector is unavailable.
-function keywordScore(chunk: string, queryWords: string[]): number {
-  const lower = chunk.toLowerCase();
-  return queryWords.reduce((score, w) => score + (lower.includes(w) ? 1 : 0), 0);
-}
-
-// ── RAG context retrieval ────────────────────────────────────
-// FULLY ISOLATED: any failure (DB error, network error, missing data)
-// is caught here and returns '' — the Groq call always continues.
-//
-// Bot isolation contract (prevents cross-bot context bleed):
-//   • Path 1 (pgvector): filter_bot_id param on match_documents RPC
-//   • Path 2 (table scan): .eq('bot_id', botId) on the website_data table
-//
-// Context cap: 3,000 characters total across all retrieved chunks.
-//
-// eslint-disable-next-line @typescript-eslint/no-explicit-any, @typescript-eslint/no-unused-vars
-// ── RAG context retrieval (FTS-only, embeddings disabled) ───
-async function fetchRagContext(supabase: any, botId: string, query: string): Promise<string> {
-  const MAX_CONTEXT_CHARS = 12000;
-
-  try {
-    // Use PostgreSQL FTS via match_documents_fts RPC
-    try {
-      const { data: docs, error } = await supabase.rpc('match_documents_fts', {
-        query_text: query,
-        match_count: 15,
-        filter_bot_id: botId,
-      });
-
-      if (error) {
-        console.warn('[RAG] FTS RPC error:', error.message);
-      } else if (docs && docs.length > 0) {
-        // Cap total context at MAX_CONTEXT_CHARS
-        let ctx = '';
-        for (const doc of docs as Record<string, unknown>[]) {
-          const t = rowText(doc);
-          if (!t) continue;
-          if (ctx.length + t.length + 4 > MAX_CONTEXT_CHARS) break;
-          ctx += (ctx ? '\n\n---\n\n' : '') + t;
-        }
-        console.log(`[RAG] FTS search: ${docs.length} docs, ${ctx.length} chars`);
-        return ctx;
-      }
-    } catch (e) {
-      console.warn('[RAG] FTS search exception:', e);
-    }
-
-    // Fallback: direct table scan with keyword-similarity ranking
-    try {
-      const { data: chunks, error } = await supabase
-        .from('website_data')
-        .select('content, url, title')
-        .eq('bot_id', botId)
-        .limit(50);
-
-      if (error) {
-        console.warn(`[RAG] table scan error for bot ${botId}: ${error.message}`);
-        return '';
-      }
-      if (!chunks || chunks.length === 0) {
-        console.log(`[RAG] no website_data rows for bot ${botId}`);
-        return '';
-      }
-
-      const queryWords = query
-        .toLowerCase()
-        .split(/\W+/)
-        .filter((w) => w.length > 2);
-
-      type ChunkRecord = { content?: string; url?: string; title?: string; heading?: string; page_title?: string; content_type?: string };
-      const scored = (chunks as ChunkRecord[])
-        .map((row) => ({
-          text: (row.content ?? '').trim(),
-          score: keywordScore(row.content ?? '', queryWords),
-        }))
-        .filter((r) => r.text.length > 0)
-        .sort((a, b) => b.score - a.score);
-
-      let ctx = '';
-      for (const { text } of scored) {
-        if (ctx.length + text.length + 4 > MAX_CONTEXT_CHARS) break;
-        ctx += (ctx ? '\n\n---\n\n' : '') + text;
-      }
-
-      console.log(`[RAG] table scan fallback: ${chunks.length} rows → ${scored.length} scored, ${ctx.length} chars`);
-      return ctx;
-    } catch (e) {
-      console.warn('[RAG] table scan exception:', e);
-      return '';
-    }
-  } catch (outer) {
-    console.error('[RAG] unhandled exception — returning empty context:', outer);
-    return '';
-  }
-}
-
 // ────────────────────────────────────────────────────────────
 // POST /api/chat
 // ────────────────────────────────────────────────────────────
@@ -530,7 +421,7 @@ export async function POST(req: NextRequest) {
         // Multi-question handling: retrieve chunks for each clause
         const chunkPromises = intentResult.subQueries.map(async (sq) => {
           const rewritten = await rewriteQuery(sq, history);
-          return retrieveHybridResult(bot_id, rewritten, 6);
+          return retrieveHybridResult(bot_id, rewritten, 6, 'hybrid');
         });
         const chunkResults = await Promise.all(chunkPromises);
         const combinedMap = new Map<string, RetrievedChunk>();
@@ -553,21 +444,27 @@ export async function POST(req: NextRequest) {
         };
       } else {
         searchTargetQuery = await rewriteQuery(trimmed, history);
-        // Use hybrid retriever (default mode) for semantic matching
-        const retrievalResult = await retrieveHybridResult(bot_id, searchTargetQuery, 12);
+        // Use hybrid retriever (vector + FTS when embeddings exist, FTS otherwise)
+        const retrievalResult = await retrieveHybridResult(bot_id, searchTargetQuery, 12, 'hybrid');
         retrievedChunks = retrievalResult.chunks;
         retrievalConfidence = retrievalResult.confidence;
       }
 
       if (retrievedChunks.length > 0) {
-        // Improved context injection format for clarity
-        ragContext = retrievedChunks
-          .map((c) => {
-            const source = c.pageTitle || c.sourceUrl || 'Website';
-            const url = c.sourceUrl ? `(${c.sourceUrl})` : '';
-            return `Source: ${source} ${url}\nContent:\n${c.content}`;
-          })
-          .join('\n\n---\n\n');
+        // Context injection format with a hard cap so large chunk sets
+        // can't blow past the model's usable context window.
+        const MAX_RAG_CONTEXT_CHARS = 12_000;
+        const parts: string[] = [];
+        let used = 0;
+        for (const c of retrievedChunks) {
+          const source = c.pageTitle || c.sourceUrl || 'Website';
+          const url = c.sourceUrl ? `(${c.sourceUrl})` : '';
+          const block = `Source: ${source} ${url}\nContent:\n${c.content}`;
+          if (parts.length > 0 && used + block.length > MAX_RAG_CONTEXT_CHARS) break;
+          parts.push(block);
+          used += block.length + 7;
+        }
+        ragContext = parts.join('\n\n---\n\n');
       }
     } catch (e) {
       console.warn('[chat/route] Hybrid RAG retrieval exception:', e);

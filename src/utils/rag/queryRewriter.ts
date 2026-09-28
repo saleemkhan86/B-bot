@@ -3,6 +3,40 @@ interface ChatMessageInput {
   content: string;
 }
 
+// Mid-sentence capitalized words that are never entities.
+const ENTITY_BLOCKLIST = new Set([
+  'we', 'you', 'they', 'our', 'your', 'their', 'this', 'that', 'these', 'those',
+  'how', 'what', 'when', 'where', 'why', 'who', 'can', 'does', 'did', 'is', 'are',
+  'do', 'don', 'if', 'but', 'and', 'for', 'with', 'the', 'yes', 'no', 'not',
+  'here', 'there', 'please', 'thank', 'thanks', 'hi', 'hey', 'hello', 'bot',
+]);
+
+const TOPIC_PATTERN = /\b(shipping|delivery|refund|return|pricing|warranty|support|subscription|plan|account)\b/i;
+
+/**
+ * Extracts likely entities (proper nouns) from recent conversation turns.
+ * Generic across customer sites: works for B.bot's "Starter/Apex" plans,
+ * a bakery's "Wedding Cakes", or a clinic's "Delhi branch" equally — no
+ * hardcoded business vocabulary.
+ */
+function extractEntitiesFromHistory(text: string): string[] {
+  const found = new Set<string>();
+  const sentences = text.split(/(?<=[.!?])\s+/);
+
+  for (const sentence of sentences) {
+    const words = sentence.match(/\b[A-Za-z][A-Za-z'-]*\b/g) || [];
+    // Skip the first word of each sentence — its capitalization is syntactic.
+    for (let i = 1; i < words.length; i++) {
+      const word = words[i];
+      if (word.length >= 3 && /^[A-Z]/.test(word) && !ENTITY_BLOCKLIST.has(word.toLowerCase())) {
+        found.add(word);
+      }
+    }
+  }
+
+  return Array.from(found).slice(0, 2);
+}
+
 /**
  * ── 11. CONVERSATION-AWARE QUERY REWRITING ─────────────────────
  * Contextualizes ambiguous multi-turn follow-ups (e.g. "Do you ship to Mumbai?" -> "How much?" -> "How much does shipping to Mumbai cost?")
@@ -30,27 +64,24 @@ export async function rewriteQuery(
 
   if (!isFollowupPattern) return query;
 
-  // 3. Extract recent entities from the last 2 messages
+  // 3. Extract entities from the last 2 messages
   const recentTurns = history.slice(-2);
   const contextText = recentTurns.map((m) => m.content).join(' ');
 
-  const locationMatch = contextText.match(/\b(mumbai|delhi|bangalore|india|usa|uk|canada|australia|europe)\b/i);
-  const planMatch = contextText.match(/\b(try it|starter|apex|pro|premium|enterprise|basic)\b/i);
-  const topicMatch = contextText.match(/\b(shipping|delivery|refund|return|pricing|warranty|support)\b/i);
+  const entities: string[] = extractEntitiesFromHistory(contextText)
+    .filter((entity) => !query.toLowerCase().includes(entity.toLowerCase()));
 
-  const entities: string[] = [];
-  if (locationMatch && !query.toLowerCase().includes(locationMatch[1].toLowerCase())) {
-    entities.push(locationMatch[1]);
-  }
-  if (planMatch && !query.toLowerCase().includes(planMatch[1].toLowerCase())) {
-    entities.push(`${planMatch[1]} plan`);
-  }
-  if (topicMatch && !query.toLowerCase().includes(topicMatch[1].toLowerCase()) && !/\b(refund|pricing|policy|terms)\b/i.test(query)) {
+  const topicMatch = contextText.match(TOPIC_PATTERN);
+  if (
+    topicMatch &&
+    !query.toLowerCase().includes(topicMatch[1].toLowerCase()) &&
+    !/\b(refund|pricing|policy|terms)\b/i.test(query)
+  ) {
     entities.push(topicMatch[1]);
   }
 
   if (entities.length > 0) {
-    const contextualized = `${query} (${entities.join(' ')})`;
+    const contextualized = `${query} (${entities.slice(0, 3).join(' ')})`;
     console.log(`[QueryRewriter] Rewrote "${query}" -> "${contextualized}"`);
     return contextualized;
   }
