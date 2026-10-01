@@ -145,11 +145,11 @@ export async function runIngestionPipeline(
     }
 
 
-    // 2. PROCESSING & CHUNKING
+    // 2. PROCESSING & CHUNKING (+ per-page embed and swap)
     await updateJobStatus(jobId, 'PROCESSING');
     console.log(`[Pipeline] Job ${jobId} processing ${crawlResult.pages.length} pages`);
 
-    const recordsToInsert: {
+    interface ChunkRecord {
       bot_id: string;
       tenant_id: string | null;
       source_id: string;
@@ -165,8 +165,9 @@ export async function runIngestionPipeline(
       content_hash: string;
       chunk_hash: string;
       embedding?: number[] | null;
-    }[] = [];
+    }
 
+    let totalChunks = 0;
     let totalChars = 0;
 
     for (const page of crawlResult.pages) {
@@ -188,36 +189,63 @@ export async function runIngestionPipeline(
 
       const normalized = normalizeDocument(page);
       const chunks: SemanticChunk[] = chunkDocument(normalized);
-
-      // Chunk BEFORE deleting: only clear stale rows when the new version
-      // actually produced replacements (never delete into an empty page).
-      if (chunks.length > 0) {
-        await db.from('website_data').delete().eq('bot_id', botId).eq('source_url', page.url);
+      if (chunks.length === 0) {
+        console.warn(`[Pipeline] No chunks produced for ${page.url} — keeping existing rows`);
+        continue;
       }
 
-      for (const chunk of chunks) {
-        totalChars += chunk.content.length;
-        recordsToInsert.push({
-          bot_id: botId,
-          tenant_id: tenantId || null,
-          source_id: jobId,
-          source_type: 'website_crawl',
-          source_url: page.url,
-          canonical_url: page.canonicalUrl,
-          page_title: page.title,
-          heading: chunk.heading,
-          content_type: page.contentType,
-          content: chunk.content,
-          document_version: 1,
-          chunk_index: chunk.chunkIndex,
-          content_hash: page.contentHash,
-          chunk_hash: chunk.chunkHash,
-        });
+      const records: ChunkRecord[] = chunks.map((chunk) => ({
+        bot_id: botId,
+        tenant_id: tenantId || null,
+        source_id: jobId,
+        source_type: 'website_crawl',
+        source_url: page.url,
+        canonical_url: page.canonicalUrl,
+        page_title: page.title,
+        heading: chunk.heading,
+        content_type: page.contentType,
+        content: chunk.content,
+        document_version: 1,
+        chunk_index: chunk.chunkIndex,
+        content_hash: page.contentHash,
+        chunk_hash: chunk.chunkHash,
+      }));
+      totalChars += records.reduce((sum, r) => sum + r.content.length, 0);
+
+      const embeddings = await generateBatchEmbeddings(records.map((r) => r.content));
+      for (let i = 0; i < records.length; i++) {
+        if (embeddings[i]) records[i].embedding = embeddings[i];
       }
+
+      // ADD-THEN-DROP per page: the old chunks stay queryable until the new
+      // ones are durably stored, so a crash or platform timeout mid-run can
+      // never leave the bot with an emptied knowledge base.
+      const { data: inserted, error: insertErr } = await db
+        .from('website_data')
+        .insert(records)
+        .select('id');
+
+      if (insertErr) {
+        console.error(`[Pipeline] Insert failed for ${page.url}:`, insertErr);
+        throw new Error(`Database storage failure on ${page.url}: ${insertErr.message}`);
+      }
+
+      const newIds: string[] = (inserted ?? []).map((r: { id: string }) => r.id);
+      if (newIds.length > 0) {
+        const { error: delErr } = await db
+          .from('website_data')
+          .delete()
+          .eq('bot_id', botId)
+          .eq('source_url', page.url)
+          .not('id', 'in', `(${newIds.join(',')})`);
+        if (delErr) console.warn(`[Pipeline] Could not drop superseded rows for ${page.url}:`, delErr.message);
+      }
+
+      totalChunks += records.length;
     }
 
-    if (recordsToInsert.length === 0) {
-      // All pages were skipped because hashes matched existing DB content!
+    if (totalChunks === 0) {
+      // Every page was unchanged (or unchunkable) — existing index is intact.
       console.log(`[Pipeline] Job ${jobId} completed — all pages up-to-date.`);
       await updateJobStatus(jobId, 'COMPLETED', {
         pages_crawled: crawlResult.pagesCrawled,
@@ -227,32 +255,8 @@ export async function runIngestionPipeline(
       return { success: true, pagesCrawled: crawlResult.pagesCrawled, totalChunks: 0, totalChars: 0 };
     }
 
-    // 3. EMBEDDING
-    await updateJobStatus(jobId, 'EMBEDDING', { total_chunks: recordsToInsert.length, total_chars: totalChars });
-    console.log(`[Pipeline] Job ${jobId} generating embeddings for ${recordsToInsert.length} chunks`);
-
-    const chunkTexts = recordsToInsert.map((r) => r.content);
-    const embeddings = await generateBatchEmbeddings(chunkTexts);
-
-    for (let i = 0; i < recordsToInsert.length; i++) {
-      if (embeddings[i]) {
-        recordsToInsert[i].embedding = embeddings[i];
-      }
-    }
-
-    // 4. INDEXING
-    await updateJobStatus(jobId, 'INDEXING');
-    console.log(`[Pipeline] Job ${jobId} storing chunks into database`);
-
-    const BATCH_INSERT_SIZE = 50;
-    for (let i = 0; i < recordsToInsert.length; i += BATCH_INSERT_SIZE) {
-      const batch = recordsToInsert.slice(i, i + BATCH_INSERT_SIZE);
-      const { error: insertErr } = await db.from('website_data').insert(batch);
-      if (insertErr) {
-        console.error('[Pipeline] Batch insert error:', insertErr);
-        throw new Error(`Database storage failure: ${insertErr.message}`);
-      }
-    }
+    // 3+4. Embedding and indexing already happened per page above.
+    await updateJobStatus(jobId, 'INDEXING', { total_chunks: totalChunks, total_chars: totalChars });
 
     // Update Bot's website_url
     await db.from('bots').update({ website_url: startingUrl }).eq('id', botId);
@@ -261,15 +265,15 @@ export async function runIngestionPipeline(
     await updateJobStatus(jobId, 'COMPLETED', {
       pages_crawled: crawlResult.pagesCrawled,
       pages_failed: crawlResult.pagesFailed,
-      total_chunks: recordsToInsert.length,
+      total_chunks: totalChunks,
       total_chars: totalChars,
     });
 
-    console.log(`[Pipeline] Job ${jobId} finished successfully! Saved ${recordsToInsert.length} chunks.`);
+    console.log(`[Pipeline] Job ${jobId} finished successfully! Saved ${totalChunks} chunks.`);
     return {
       success: true,
       pagesCrawled: crawlResult.pagesCrawled,
-      totalChunks: recordsToInsert.length,
+      totalChunks,
       totalChars,
     };
   } catch (pipelineErr: unknown) {

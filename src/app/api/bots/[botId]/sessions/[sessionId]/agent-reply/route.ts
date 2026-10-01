@@ -82,6 +82,9 @@ export async function POST(req: NextRequest, { params }: RouteParams) {
       session_id: sessionId,
       bot_id: botId,
       sender: 'agent' as const,
+      // `message` is NOT NULL in this schema; omitting it fails the insert and
+      // the agent reply would never be stored. Write both column variants.
+      message: messageText,
       message_text: messageText,
       created_at: now,
     };

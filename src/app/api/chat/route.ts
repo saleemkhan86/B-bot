@@ -21,6 +21,7 @@ export const dynamic = 'force-dynamic';
 
 // ── Constants ────────────────────────────────────────────────
 const GROQ_API_URL = 'https://api.groq.com/openai/v1/chat/completions';
+const DEFAULT_GROQ_MODEL = 'openai/gpt-oss-20b';
 
 // Lead-capture instruction: collect Name, Email, and Reason before escalating.
 // Human handoff instructions - ONLY when user explicitly requests human support
@@ -94,6 +95,36 @@ function isRateLimited(sid: string): boolean {
   if (prev && now - prev < RATE_MS) return true;
   lastReq.set(sid, now);
   return false;
+}
+
+// ── Persist a chat message across schema variants ────────────
+// This project's chat_messages keeps `message TEXT NOT NULL` next to the
+// nullable `message_text`. An insert that only sets message_text violates the
+// NOT NULL and fails outright, so both columns are written together. If a
+// deployment's schema has no message_text, retry with the legacy column only.
+async function insertChatMessage(
+  db: ReturnType<typeof makeAdminClient>,
+  row: { session_id: string; bot_id: string; sender: string; text: string; created_at: string }
+): Promise<{ error: { message: string; code?: string } | null; id: string | null }> {
+  const base = { session_id: row.session_id, bot_id: row.bot_id, sender: row.sender, created_at: row.created_at };
+
+  const first = await db
+    .from('chat_messages')
+    .insert({ ...base, message: row.text, message_text: row.text })
+    .select('id')
+    .maybeSingle();
+  if (!first.error) return { error: null, id: first.data?.id ? String(first.data.id) : null };
+
+  const err = first.error;
+  if (err.message.includes('message_text') || err.message.includes('schema cache') || err.code === 'PGRST204') {
+    const fb = await db
+      .from('chat_messages')
+      .insert({ ...base, message: row.text })
+      .select('id')
+      .maybeSingle();
+    return { error: fb.error ?? null, id: fb.data?.id ? String(fb.data.id) : null };
+  }
+  return { error: err, id: null };
 }
 
 // ────────────────────────────────────────────────────────────
@@ -228,11 +259,10 @@ export async function POST(req: NextRequest) {
     let msgErr: { message: string; code?: string } | null = null;
 
     try {
-      const r = await db.from('chat_messages').insert({
-        session_id: sessionId, bot_id,
-        sender: 'user', message_text: trimmed, created_at: now,
+      const r = await insertChatMessage(db, {
+        session_id: sessionId, bot_id, sender: 'user', text: trimmed, created_at: now,
       });
-      msgErr = r.error ?? null;
+      msgErr = r.error;
 
       // Detect human handoff / contact info requests and record in leads table
       const emailMatch = trimmed.match(/([a-zA-Z0-9._%+-]+@[a-zA-Z0-9.-]+\.[a-zA-Z]{2,})/i);
@@ -256,14 +286,7 @@ export async function POST(req: NextRequest) {
         }
       }
 
-      // Legacy schema fallback ('message' column)
-      if (msgErr && (msgErr.message.includes('schema cache') || msgErr.message.includes('column') || msgErr.code === 'PGRST204')) {
-        const fb = await db.from('chat_messages').insert({
-          session_id: sessionId, bot_id,
-          sender: 'user', message: trimmed, created_at: now,
-        });
-        msgErr = fb.error ?? null;
-      }
+      // Legacy schema fallback is handled inside insertChatMessage.
     } catch (e) {
       msgErr = { message: String(e) };
     }
@@ -307,8 +330,11 @@ export async function POST(req: NextRequest) {
       );
     }
 
-    // ── 10. Resolve model (always llama-3.1-8b-instant for cost/speed) ──────
-    const activeModel = 'llama-3.1-8b-instant';
+    // ── 10. Resolve model ──────────────────────────────────────
+    // Groq retires model names; a hardcoded one silently turns every answer
+    // into the fallback text (HTTP 404 -> customFallback). GROQ_MODEL lets you
+    // switch models on a dead deployment without a code change.
+    const activeModel = process.env.GROQ_MODEL?.trim() || DEFAULT_GROQ_MODEL;
     console.log(`[chat/route] model: ${activeModel}`);
 
     // ── 11. Resolve temperature (override to 0.2 for factual accuracy) ─────
@@ -326,18 +352,13 @@ export async function POST(req: NextRequest) {
     if (intentResult.fastReply) {
       console.log(`[chat/route] Intent Fast-Path: ${intentResult.intent}`);
       const replyTime = new Date().toISOString();
-      const botMessageId = crypto.randomUUID();
 
-      await db.from('chat_messages').insert({
-        session_id: sessionId,
-        bot_id,
-        sender: 'bot',
-        message_text: intentResult.fastReply,
-        created_at: replyTime,
+      const { id } = await insertChatMessage(db, {
+        session_id: sessionId, bot_id, sender: 'bot', text: intentResult.fastReply, created_at: replyTime,
       });
 
       return NextResponse.json(
-        { response: intentResult.fastReply, messageId: botMessageId, sources: [] },
+        { response: intentResult.fastReply, messageId: id ?? crypto.randomUUID(), sources: [] },
         { headers: corsHeaders }
       );
     }
@@ -349,14 +370,9 @@ export async function POST(req: NextRequest) {
         customFallback ||
         "I'm sorry, I can't help with that request.";
       const replyTime = new Date().toISOString();
-      const botMessageId = crypto.randomUUID();
 
-      await db.from('chat_messages').insert({
-        session_id: sessionId,
-        bot_id,
-        sender: 'bot',
-        message_text: blockedReply,
-        created_at: replyTime,
+      const { id } = await insertChatMessage(db, {
+        session_id: sessionId, bot_id, sender: 'bot', text: blockedReply, created_at: replyTime,
       });
 
       console.log(
@@ -364,7 +380,7 @@ export async function POST(req: NextRequest) {
       );
 
       return NextResponse.json(
-        { response: blockedReply, messageId: botMessageId, sources: [] },
+        { response: blockedReply, messageId: id ?? crypto.randomUUID(), sources: [] },
         { headers: corsHeaders }
       );
     }
@@ -380,24 +396,31 @@ export async function POST(req: NextRequest) {
         .filter((m) => m.content.length > 0);
     } else {
       try {
+        // Rows are written to message_text, falling back to the legacy
+        // `message` column (see §7). A writer that landed on `message` while
+        // the reader only looks at `message_text` silently yields empty
+        // history, which kills multi-turn memory — so read both.
         const { data: rows } = await db
           .from('chat_messages')
-          .select('sender, message_text')
+          .select('sender, message_text, message')
           .eq('session_id', sessionId)
           .order('created_at', { ascending: false })
           .limit(11);
 
         if (rows) {
+          const textOf = (m: { message_text?: string | null; message?: string | null }) =>
+            (m.message_text ?? m.message ?? '').trim();
+
           let r = rows;
-          if (r.length > 0 && r[0].sender === 'user' && r[0].message_text === trimmed) {
+          if (r.length > 0 && r[0].sender === 'user' && textOf(r[0]) === trimmed) {
             r = r.slice(1);
           }
           history = r
             .slice(0, 10)
             .reverse()
-            .map((m: { sender: string; message_text: string | null }) => ({
+            .map((m: { sender: string; message_text?: string | null; message?: string | null }) => ({
               role: m.sender === 'bot' ? 'assistant' : 'user',
-              content: (m.message_text ?? '').trim(),
+              content: textOf(m),
             }))
             .filter((m) => m.content.length > 0);
         }
@@ -486,18 +509,13 @@ export async function POST(req: NextRequest) {
     if (retrievedChunks.length === 0) {
       const fallbackReply = `I don't have that specific information in my knowledge base.`;
       const replyTime = new Date().toISOString();
-      const botMessageId = crypto.randomUUID();
 
-      await db.from('chat_messages').insert({
-        session_id: sessionId,
-        bot_id,
-        sender: 'bot',
-        message_text: fallbackReply,
-        created_at: replyTime,
+      const { id } = await insertChatMessage(db, {
+        session_id: sessionId, bot_id, sender: 'bot', text: fallbackReply, created_at: replyTime,
       });
 
       return NextResponse.json(
-        { response: fallbackReply, messageId: botMessageId, sources: [] },
+        { response: fallbackReply, messageId: id ?? crypto.randomUUID(), sources: [] },
         { headers: corsHeaders }
       );
     }
@@ -610,18 +628,18 @@ export async function POST(req: NextRequest) {
 
       if (!groqRes.ok) {
         const errText = await groqRes.text().catch(() => '(unreadable)');
-        console.error(`[chat/route] Groq HTTP ${groqRes.status}:`, errText);
+        console.error(`[chat/route] Groq HTTP ${groqRes.status} (model=${activeModel}):`, errText);
         botReply = groqRes.status === 429
           ? 'AI rate limit reached — please try again in a moment.'
-          : customFallback;
+          : 'I am having trouble answering right now — please try again in a moment.';
       } else {
         const json = await groqRes.json();
         const choice = json?.choices?.[0]?.message?.content;
         botReply = (typeof choice === 'string' && choice.trim()) ? choice.trim() : customFallback;
       }
     } catch (e) {
-      console.error('[chat/route] Groq fetch exception:', e);
-      botReply = customFallback;
+      console.error(`[chat/route] Groq fetch exception (model=${activeModel}):`, e);
+      botReply = 'I am having trouble answering right now — please try again in a moment.';
     }
 
     const initialSourceIntegrity = validateSourceIntegrity(botReply, retrievedChunks);
@@ -666,34 +684,14 @@ export async function POST(req: NextRequest) {
     const replyTime = new Date().toISOString();
     let botMessageId: string = crypto.randomUUID(); // fallback id
     try {
-      const { data: replyData, error: replyErr } = await db
-        .from('chat_messages')
-        .insert({
-          session_id: sessionId, bot_id,
-          sender: 'bot', message_text: botReply, created_at: replyTime,
-        })
-        .select('id')
-        .maybeSingle();
-
+      const { error: replyErr, id } = await insertChatMessage(db, {
+        session_id: sessionId, bot_id, sender: 'bot', text: botReply, created_at: replyTime,
+      });
       if (replyErr) {
-        // Legacy schema fallback ('message' column)
-        if (replyErr.message.includes('schema cache') || replyErr.message.includes('column') ||
-          (replyErr as { code?: string }).code === 'PGRST204') {
-          const { data: legacyData } = await db
-            .from('chat_messages')
-            .insert({
-              session_id: sessionId, bot_id,
-              sender: 'bot', message: botReply, created_at: replyTime,
-            })
-            .select('id')
-            .maybeSingle();
-          if (legacyData?.id) botMessageId = String(legacyData.id);
-        } else {
-          // Non-fatal — reply was generated; just log the write failure
-          console.error('[chat/route] bot reply insert failed:', replyErr.message);
-        }
-      } else if (replyData?.id) {
-        botMessageId = String(replyData.id);
+        // Non-fatal — reply was generated; just log the write failure
+        console.error('[chat/route] bot reply insert failed:', replyErr.message);
+      } else if (id) {
+        botMessageId = id;
       }
     } catch (e) {
       console.error('[chat/route] bot reply insert exception:', e);
