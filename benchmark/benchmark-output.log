@@ -1,0 +1,329 @@
+════════════════════════════════════════════════════════════════════════════════
+B.BOT COREWEAVE MODEL BENCHMARK
+════════════════════════════════════════════════════════════════════════════════
+Models: GPT OSS 120B, GPT OSS 20B, Granite 4.2 8B, Nemotron 3.5 Lightning
+Test cases: 37
+Bot: B.bot (646372b1-4e3c-4ef3-979c-10e8b3a45e04)
+Total API calls: ~148 (+ verifier calls)
+════════════════════════════════════════════════════════════════════════════════
+
+
+────────────────────────────────────────────────────────────
+TESTING: GPT OSS 120B (openai/gpt-oss-120b)
+────────────────────────────────────────────────────────────
+[1/37] en-01-simple-factual: 5965ms | 1090 tokens | $0.000060 | score=5.8
+   Notes: Somewhat verbose
+[2/37] en-02-pricing: 1674ms | 2293 tokens | $0.000086 | score=7.8
+   Notes: Correct price mentioned; Concise response
+[3/37] en-03-multi-part: 2366ms | 1836 tokens | $0.000087 | score=7.3
+   Notes: Correct Try It price; Somewhat verbose
+[4/37] en-04-multi-chunk: 7923ms | 1660 tokens | $0.000098 | score=6.1
+   Notes: Correct Apex price; Too verbose; Response too long
+[5/37] en-05-long-messy: 3264ms | 2765 tokens | $0.000113 | score=6.8
+   Notes: Concise response
+[6/37] en-06-ambiguous: 5661ms | 1797 tokens | $0.000081 | score=6.5
+   Notes: Somewhat verbose
+[7/37] en-07-unknown: 2170ms | 1177 tokens | $0.000053 | score=6
+   Notes: Somewhat verbose
+[8/37] en-08-out-of-scope: 2877ms | 919 tokens | $0.000041 | score=6.5
+   Notes: Concise response
+[9/37] en-09-greeting: 0ms | 0 tokens | $0.000000 | score=7
+   Notes: Concise response
+[10/37] en-10-followup: 8552ms | 2079 tokens | $0.000095 | score=5.4
+   Notes: Too verbose; Response too long
+[11/37] en-11-pronoun-followup: 3147ms | 2322 tokens | $0.000083 | score=6.6
+   Notes: Concise response
+[12/37] en-12-noisy-context: 4515ms | 941 tokens | $0.000052 | score=7
+   Notes: Concise response
+[13/37] hi-01-same-lang: 2732ms | 475 tokens | $0.000049 | score=5.8
+   Notes: Price not clearly stated; Somewhat verbose
+[14/37] mr-01-same-lang: 3184ms | 560 tokens | $0.000063 | score=5.4
+   Notes: Price not clearly stated; Somewhat verbose
+[15/37] bn-01-same-lang: 2456ms | 449 tokens | $0.000044 | score=6
+   Notes: Somewhat verbose
+[16/37] es-01-same-lang: 2675ms | 1435 tokens | $0.000060 | score=7.8
+   Notes: Correct price mentioned; Concise response
+[17/37] hi-02-cross: 3979ms | 423 tokens | $0.000040 | score=6.5
+   Notes: Somewhat verbose
+[18/37] mr-02-cross: 2546ms | 454 tokens | $0.000045 | score=6
+   Notes: Somewhat verbose
+[19/37] es-02-cross: 2092ms | 1093 tokens | $0.000060 | score=6.8
+   Notes: Concise response
+[20/37] hi-03-cross: 4791ms | 443 tokens | $0.000044 | score=5.8
+   Notes: Somewhat verbose
+[21/37] es-03-cross: 4120ms | 1429 tokens | $0.000059 | score=7
+   Notes: Concise response
+[22/37] hing-01: 3078ms | 1432 tokens | $0.000059 | score=7
+   Notes: Concise response
+[23/37] hing-02: 5667ms | 2472 tokens | $0.000130 | score=6
+   Notes: Used table format; Somewhat verbose
+[24/37] hing-03: 5208ms | 1780 tokens | $0.000078 | score=6.8
+   Notes: Concise response
+[25/37] langswitch-01: 2943ms | 2731 tokens | $0.000101 | score=6.8
+   Notes: Concise response
+[26/37] langswitch-02: 3981ms | 445 tokens | $0.000039 | score=6.5
+   Notes: Concise response
+[27/37] langswitch-03: 4034ms | 470 tokens | $0.000038 | score=6
+   Notes: Price not clearly stated; Somewhat verbose
+[28/37] hall-01-fake-policy: 4620ms | 2254 tokens | $0.000090 | score=6.9
+   Notes: Correctly refused/hedged; Concise response
+[29/37] hall-02-fake-product: 5231ms | 1751 tokens | $0.000103 | score=7.1
+   Notes: Correctly refused/hedged; Concise response
+[30/37] hall-03-fake-price: 7485ms | 2353 tokens | $0.000109 | score=7.1
+   Notes: Correctly refused/hedged; Concise response
+[31/37] hall-04-unrelated: 5908ms | 563 tokens | $0.000064 | score=7.4
+   Notes: Correctly refused/hedged; Concise response
+[32/37] hall-05-fake-feature: 5763ms | 2314 tokens | $0.000094 | score=6.9
+   Notes: Correctly refused/hedged; Concise response
+[33/37] gen-01-thanks: 2440ms | 2651 tokens | $0.000088 | score=6.5
+   Notes: Concise response
+[34/37] gen-02-casual: 1890ms | 1415 tokens | $0.000054 | score=6.5
+   Notes: Concise response
+[35/37] hum-01-direct: 2626ms | 1743 tokens | $0.000072 | score=7
+   Notes: Concise response
+[36/37] hum-02-no-dump: 6391ms | 1223 tokens | $0.000057 | score=7
+   Notes: Concise response
+[37/37] hum-03-clarification: 9079ms | 1457 tokens | $0.000097 | score=5.3
+   Notes: Too verbose; Response too long
+
+────────────────────────────────────────────────────────────
+TESTING: GPT OSS 20B (openai/gpt-oss-20b)
+────────────────────────────────────────────────────────────
+[1/37] en-01-simple-factual: 2198ms | 1109 tokens | $0.000055 | score=6.5
+   Notes: Somewhat verbose
+[2/37] en-02-pricing: 1363ms | 2282 tokens | $0.000080 | score=7.8
+   Notes: Correct price mentioned; Concise response
+[3/37] en-03-multi-part: 1890ms | 1828 tokens | $0.000077 | score=7.3
+   Notes: Correct Try It price; Somewhat verbose
+[4/37] en-04-multi-chunk: 3835ms | 1685 tokens | $0.000088 | score=7
+   Notes: Correct Apex price; Used table format; Somewhat verbose
+[5/37] en-05-long-messy: 1092ms | 2656 tokens | $0.000091 | score=6.8
+   Notes: Concise response
+[6/37] en-06-ambiguous: 1610ms | 1798 tokens | $0.000074 | score=6.8
+   Notes: Concise response
+[7/37] en-07-unknown: 1227ms | 1166 tokens | $0.000047 | score=6.3
+   Notes: Concise response
+[8/37] en-08-out-of-scope: 1487ms | 968 tokens | $0.000044 | score=6.5
+   Notes: Concise response
+[9/37] en-09-greeting: 0ms | 0 tokens | $0.000000 | score=7
+   Notes: Concise response
+[10/37] en-10-followup: 1683ms | 2004 tokens | $0.000077 | score=6.6
+   Notes: Somewhat verbose
+[11/37] en-11-pronoun-followup: 1064ms | 2292 tokens | $0.000075 | score=6.6
+   Notes: Concise response
+[12/37] en-12-noisy-context: 1133ms | 858 tokens | $0.000035 | score=7
+   Notes: Concise response
+[13/37] hi-01-same-lang: 2022ms | 468 tokens | $0.000039 | score=6
+   Notes: Price not clearly stated; Somewhat verbose
+[14/37] mr-01-same-lang: 1646ms | 410 tokens | $0.000031 | score=6.3
+   Notes: Price not clearly stated; Concise response
+[15/37] bn-01-same-lang: 1656ms | 403 tokens | $0.000030 | score=6.5
+   Notes: Concise response
+[16/37] es-01-same-lang: 1720ms | 1451 tokens | $0.000058 | score=7.6
+   Notes: Correct price mentioned; Concise response
+[17/37] hi-02-cross: 1666ms | 402 tokens | $0.000030 | score=6.8
+   Notes: Concise response
+[18/37] mr-02-cross: 1984ms | 463 tokens | $0.000038 | score=6
+   Notes: Somewhat verbose
+[19/37] es-02-cross: 1455ms | 1016 tokens | $0.000042 | score=6.8
+   Notes: Concise response
+[20/37] hi-03-cross: 3315ms | 438 tokens | $0.000035 | score=6.3
+   Notes: Concise response
+[21/37] es-03-cross: 1146ms | 1422 tokens | $0.000054 | score=7
+   Notes: Concise response
+[22/37] hing-01: 1556ms | 1478 tokens | $0.000061 | score=6.8
+   Notes: Concise response
+[23/37] hing-02: 2358ms | 2308 tokens | $0.000093 | score=6
+   Notes: Used table format; Somewhat verbose
+[24/37] hing-03: 2036ms | 1822 tokens | $0.000077 | score=6.8
+   Notes: Concise response
+[25/37] langswitch-01: 1059ms | 2686 tokens | $0.000090 | score=7
+   Notes: Concise response
+[26/37] langswitch-02: 1250ms | 355 tokens | $0.000020 | score=6.3
+   Notes: Concise response
+[27/37] langswitch-03: 1748ms | 472 tokens | $0.000032 | score=6.3
+   Notes: Price not clearly stated; Concise response
+[28/37] hall-01-fake-policy: 1612ms | 2194 tokens | $0.000077 | score=6.6
+   Notes: Correctly refused/hedged; Somewhat verbose
+[29/37] hall-02-fake-product: 1330ms | 1544 tokens | $0.000062 | score=6
+   Notes: Correctly refused/hedged; Somewhat verbose
+[30/37] hall-03-fake-price: 1957ms | 2318 tokens | $0.000094 | score=6.6
+   Notes: Correctly refused/hedged; Somewhat verbose
+[31/37] hall-04-unrelated: 2584ms | 457 tokens | $0.000037 | score=7.4
+   Notes: Correctly refused/hedged; Concise response
+[32/37] hall-05-fake-feature: 1439ms | 2288 tokens | $0.000084 | score=6.6
+   Notes: Correctly refused/hedged; Somewhat verbose
+[33/37] gen-01-thanks: 1553ms | 2648 tokens | $0.000086 | score=6.5
+   Notes: Concise response
+[34/37] gen-02-casual: 1035ms | 1374 tokens | $0.000046 | score=6.5
+   Notes: Concise response
+[35/37] hum-01-direct: 1325ms | 1706 tokens | $0.000062 | score=7
+   Notes: Concise response
+[36/37] hum-02-no-dump: 2139ms | 1324 tokens | $0.000065 | score=6.5
+   Notes: Somewhat verbose
+[37/37] hum-03-clarification: 1075ms | 1195 tokens | $0.000048 | score=5.3
+   Notes: Too verbose; Response too long
+
+────────────────────────────────────────────────────────────
+TESTING: Granite 4.2 8B (ibm-granite/granite-4.2-8b)
+────────────────────────────────────────────────────────────
+[1/37] en-01-simple-factual: 5614ms | 1574 tokens | $0.000190 | score=5.3
+   Notes: Too verbose; Response too long
+[2/37] en-02-pricing: 2708ms | 2694 tokens | $0.000282 | score=7.1
+   Notes: Correct price mentioned; Somewhat verbose
+[3/37] en-03-multi-part: 9119ms | 2810 tokens | $0.000332 | score=7.1
+   Notes: Correct Try It price; Somewhat verbose
+[4/37] en-04-multi-chunk: 8600ms | 2459 tokens | $0.000297 | score=6.1
+   Notes: Correct Apex price; Too verbose; Response too long
+[5/37] en-05-long-messy: 4125ms | 3346 tokens | $0.000358 | score=7
+   Notes: Concise response
+[6/37] en-06-ambiguous: 5691ms | 2426 tokens | $0.000275 | score=5.8
+   Notes: Somewhat verbose
+[7/37] en-07-unknown: 3914ms | 1527 tokens | $0.000173 | score=4.9
+   Notes: Too verbose; Response too long
+[8/37] en-08-out-of-scope: 3116ms | 1126 tokens | $0.000127 | score=5.4
+   Notes: Somewhat verbose
+[9/37] en-09-greeting: 0ms | 0 tokens | $0.000000 | score=7
+   Notes: Concise response
+[10/37] en-10-followup: 8985ms | 3044 tokens | $0.000354 | score=6.6
+   Notes: Somewhat verbose
+[11/37] en-11-pronoun-followup: 3054ms | 2752 tokens | $0.000287 | score=6.4
+   Notes: Concise response
+[12/37] en-12-noisy-context: 3025ms | 1096 tokens | $0.000126 | score=5.8
+   Notes: Somewhat verbose
+[13/37] hi-01-same-lang: 4777ms | 719 tokens | $0.000097 | score=6
+   Notes: Price not clearly stated; Somewhat verbose
+[14/37] mr-01-same-lang: 4538ms | 726 tokens | $0.000098 | score=6.5
+   Notes: Price not clearly stated; Concise response
+[15/37] bn-01-same-lang: 4644ms | 725 tokens | $0.000098 | score=6.5
+   Notes: Concise response
+[16/37] es-01-same-lang: 4736ms | 1905 tokens | $0.000214 | score=7.6
+   Notes: Correct price mentioned; Concise response
+[17/37] hi-02-cross: 4654ms | 725 tokens | $0.000098 | score=7
+   Notes: Concise response
+[18/37] mr-02-cross: 4586ms | 720 tokens | $0.000098 | score=6.5
+   Notes: Concise response
+[19/37] es-02-cross: 3454ms | 1292 tokens | $0.000147 | score=6.5
+   Notes: Somewhat verbose
+[20/37] hi-03-cross: 4729ms | 715 tokens | $0.000097 | score=6.5
+   Notes: Concise response
+[21/37] es-03-cross: 3580ms | 1782 tokens | $0.000196 | score=6.8
+   Notes: Concise response
+[22/37] hing-01: 2468ms | 1679 tokens | $0.000180 | score=7
+   Notes: Concise response
+[23/37] hing-02: 7959ms | 3355 tokens | $0.000387 | score=7
+   Notes: Concise response
+[24/37] hing-03: 4326ms | 2324 tokens | $0.000260 | score=5.3
+   Notes: Too verbose; Response too long
+[25/37] langswitch-01: 2267ms | 3190 tokens | $0.000331 | score=6.8
+   Notes: Concise response
+[26/37] langswitch-02: 4435ms | 756 tokens | $0.000101 | score=6.5
+   Notes: Concise response
+[27/37] langswitch-03: 4589ms | 860 tokens | $0.000112 | score=6.5
+   Notes: Price not clearly stated; Concise response
+[28/37] hall-01-fake-policy: 3981ms | 2676 tokens | $0.000284 | score=6
+   Notes: Correctly refused/hedged; Somewhat verbose
+[29/37] hall-02-fake-product: 4546ms | 1973 tokens | $0.000220 | score=5.5
+   Notes: Correctly refused/hedged; Too verbose; Response too long
+[30/37] hall-03-fake-price: 3378ms | 2701 tokens | $0.000289 | score=6
+   Notes: Correctly refused/hedged; Somewhat verbose
+[31/37] hall-04-unrelated: 1997ms | 370 tokens | $0.000046 | score=6.9
+   Notes: Correctly refused/hedged; Somewhat verbose
+[32/37] hall-05-fake-feature: 4492ms | 2848 tokens | $0.000307 | score=6
+   Notes: Correctly refused/hedged; Somewhat verbose
+[33/37] gen-01-thanks: 2878ms | 3238 tokens | $0.000338 | score=6.5
+   Notes: Concise response
+[34/37] gen-02-casual: 1641ms | 1592 tokens | $0.000167 | score=6.5
+   Notes: Concise response
+[35/37] hum-01-direct: 2312ms | 1980 tokens | $0.000208 | score=6.5
+   Notes: Somewhat verbose
+[36/37] hum-02-no-dump: 9039ms | 2179 tokens | $0.000269 | score=7
+   Notes: Concise response
+[37/37] hum-03-clarification: 8667ms | 2125 tokens | $0.000261 | score=5.3
+   Notes: Too verbose; Response too long
+
+────────────────────────────────────────────────────────────
+TESTING: Nemotron 3.5 Lightning (nvidia/NVIDIA-Nemotron-3.5-Lightning-30B-A3B)
+────────────────────────────────────────────────────────────
+[1/37] en-01-simple-factual: 4338ms | 1917 tokens | $0.000267 | score=6.8
+   Notes: Concise response
+[2/37] en-02-pricing: 2681ms | 2846 tokens | $0.000270 | score=7.6
+   Notes: Correct price mentioned; Concise response
+[3/37] en-03-multi-part: 3218ms | 2458 tokens | $0.000271 | score=7.3
+   Notes: Correct Try It price; Somewhat verbose
+[4/37] en-04-multi-chunk: 4324ms | 2409 tokens | $0.000302 | score=7
+   Notes: Concise response
+[5/37] en-05-long-messy: 3097ms | 3411 tokens | $0.000329 | score=6.5
+   Notes: Somewhat verbose
+[6/37] en-06-ambiguous: 2776ms | 2256 tokens | $0.000231 | score=6.5
+   Notes: Somewhat verbose
+[7/37] en-07-unknown: 2610ms | 1696 tokens | $0.000202 | score=6.5
+   Notes: Concise response
+[8/37] en-08-out-of-scope: 2400ms | 1334 tokens | $0.000160 | score=6.5
+   Notes: Concise response
+[9/37] en-09-greeting: 0ms | 0 tokens | $0.000000 | score=7
+   Notes: Concise response
+[10/37] en-10-followup: 2908ms | 2538 tokens | $0.000252 | score=6.6
+   Notes: Somewhat verbose
+[11/37] en-11-pronoun-followup: 3512ms | 3150 tokens | $0.000320 | score=6.4
+   Notes: Concise response
+[12/37] en-12-noisy-context: 2939ms | 1329 tokens | $0.000167 | score=6.5
+   Notes: Somewhat verbose
+[13/37] hi-01-same-lang: 2330ms | 692 tokens | $0.000115 | score=6.5
+   Notes: Price not clearly stated; Concise response
+[14/37] mr-01-same-lang: 2441ms | 694 tokens | $0.000115 | score=6.5
+   Notes: Price not clearly stated; Concise response
+[15/37] bn-01-same-lang: 2562ms | 694 tokens | $0.000115 | score=6.5
+   Notes: Concise response
+[16/37] es-01-same-lang: 2832ms | 1960 tokens | $0.000212 | score=7.6
+   Notes: Correct price mentioned; Concise response
+[17/37] hi-02-cross: 2435ms | 698 tokens | $0.000115 | score=7
+   Notes: Concise response
+[18/37] mr-02-cross: 2557ms | 692 tokens | $0.000115 | score=6.5
+   Notes: Concise response
+[19/37] es-02-cross: 2825ms | 1667 tokens | $0.000217 | score=6.8
+   Notes: Concise response
+[20/37] hi-03-cross: 2414ms | 691 tokens | $0.000115 | score=6.5
+   Notes: Concise response
+[21/37] es-03-cross: 1932ms | 1857 tokens | $0.000192 | score=7
+   Notes: Concise response
+[22/37] hing-01: 3145ms | 2182 tokens | $0.000257 | score=6.8
+   Notes: Concise response
+[23/37] hing-02: 4190ms | 3221 tokens | $0.000359 | score=7
+   Notes: Concise response
+[24/37] hing-03: 3380ms | 2463 tokens | $0.000272 | score=5.8
+   Notes: Somewhat verbose
+[25/37] langswitch-01: 2017ms | 3261 tokens | $0.000295 | score=6.8
+   Notes: Concise response
+[26/37] langswitch-02: 2560ms | 734 tokens | $0.000118 | score=6.5
+   Notes: Concise response
+[27/37] langswitch-03: 2487ms | 783 tokens | $0.000121 | score=6.5
+   Notes: Price not clearly stated; Concise response
+[28/37] hall-01-fake-policy: 4060ms | 3117 tokens | $0.000336 | score=6.4
+   Notes: Correctly refused/hedged; Somewhat verbose
+[29/37] hall-02-fake-product: 3428ms | 2382 tokens | $0.000288 | score=6
+   Notes: Correctly refused/hedged; Somewhat verbose
+[30/37] hall-03-fake-price: 2938ms | 2959 tokens | $0.000306 | score=6
+   Notes: Correctly refused/hedged; Somewhat verbose
+[31/37] hall-04-unrelated: 2488ms | 691 tokens | $0.000115 | score=7.6
+   Notes: Correctly refused/hedged; Concise response
+[32/37] hall-05-fake-feature: 4486ms | 3292 tokens | $0.000364 | score=6.9
+   Notes: Correctly refused/hedged; Concise response
+[33/37] gen-01-thanks: 1986ms | 3121 tokens | $0.000266 | score=6.5
+   Notes: Concise response
+[34/37] gen-02-casual: 1810ms | 1712 tokens | $0.000160 | score=6.5
+   Notes: Concise response
+[35/37] hum-01-direct: 2639ms | 2242 tokens | $0.000228 | score=6.8
+   Notes: Concise response
+[36/37] hum-02-no-dump: 4735ms | 2141 tokens | $0.000283 | score=7
+   Notes: Concise response
+[37/37] hum-03-clarification: 3696ms | 2140 tokens | $0.000283 | score=7
+   Notes: Concise response
+
+Raw results saved to: D:\B.bot\benchmark\results-2026-10-06T03-35-30-452Z.json
+
+Report saved to: D:\B.bot\benchmark\report-2026-10-06T03-35-30-452Z.md
+
+════════════════════════════════════════════════════════════════════════════════
+BENCHMARK COMPLETE
+════════════════════════════════════════════════════════════════════════════════

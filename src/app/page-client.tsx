@@ -58,6 +58,8 @@ import {
 } from "lucide-react";
 
 import { PLAN_CONFIGS, getPlanConfig, PlanTier } from "@/config/plans";
+import ReactMarkdown from "react-markdown";
+import remarkGfm from "remark-gfm";
 
 // Navigation Tabs
 type Tab = "overview" | "factory" | "design" | "logs" | "leads" | "settings" | "account";
@@ -1926,7 +1928,13 @@ export default function Dashboard() {
                                   {!isUser && (
                                     <span className="block text-[9px] font-semibold text-indigo-400 mb-1">Bot</span>
                                   )}
-                                  <p className="whitespace-pre-wrap break-words">{displayText}</p>
+                                  {isUser ? (
+                                    <p className="whitespace-pre-wrap break-words">{displayText}</p>
+                                  ) : (
+                                    <div className="prose prose-xs dark:prose-invert max-w-none break-words [&_p]:my-1 [&_p:last-child]:mb-0 [&_ul]:my-1 [&_ol]:my-1 [&_li]:my-0 [&_h1]:text-sm [&_h2]:text-sm [&_h3]:text-xs [&_code]:bg-black/10 [&_code]:px-1 [&_code]:rounded [&_pre]:bg-black/10 [&_pre]:rounded [&_pre]:p-2 [&_pre]:text-xs [&_table]:text-xs [&_th]:border [&_th]:border-gray-300 [&_th]:dark:border-gray-600 [&_td]:border [&_td]:border-gray-300 [&_td]:dark:border-gray-600 [&_th]:px-2 [&_td]:px-2">
+                                      <ReactMarkdown remarkPlugins={[remarkGfm]}>{displayText}</ReactMarkdown>
+                                    </div>
+                                  )}
                                   <span className="text-[9px] opacity-60 mt-1 block text-right">
                                     {new Date(m.created_at).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" })}
                                   </span>

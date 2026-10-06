@@ -1,7 +1,7 @@
 import { RetrievedChunk, RetrievalConfidence } from './hybridRetriever';
 
 export interface VerificationInput {
-  groqApiKey: string;
+  apiKey: string;
   model: string;
   question: string;
   answer: string;
@@ -20,7 +20,7 @@ export interface VerificationResult {
   reason: 'not_needed' | 'supported' | 'revised' | 'fallback' | 'verification_failed';
 }
 
-const GROQ_API_URL = 'https://api.groq.com/openai/v1/chat/completions';
+const LLM_API_URL = 'https://api.inference.wandb.ai/v1/chat/completions';
 
 export function answerContainsHighRiskClaim(answer: string): boolean {
   return /\b(price|pricing|cost|fee|charge|refund|return|policy|warranty|guarantee|shipping|delivery|deliver|days?|hours?|free|discount|plan|subscription|cancel|cancellation)\b/i.test(
@@ -46,19 +46,19 @@ export function shouldVerifyAnswer(
   return false;
 }
 
-async function callGroq(
-  groqApiKey: string,
+async function callLLM(
+  apiKey: string,
   model: string,
   messages: { role: 'system' | 'user' | 'assistant'; content: string }[],
   maxCompletionTokens: number,
   signal?: AbortSignal
 ): Promise<string | null> {
   try {
-    const res = await fetch(GROQ_API_URL, {
+    const res = await fetch(LLM_API_URL, {
       method: 'POST',
       headers: {
         'Content-Type': 'application/json',
-        Authorization: `Bearer ${groqApiKey}`,
+        Authorization: `Bearer ${apiKey}`,
       },
       body: JSON.stringify({
         model,
@@ -72,7 +72,7 @@ async function callGroq(
     });
 
     if (!res.ok) {
-      console.warn(`[AnswerVerifier] Groq HTTP ${res.status}`);
+      console.warn(`[AnswerVerifier] LLM HTTP ${res.status}`);
       return null;
     }
 
@@ -80,7 +80,7 @@ async function callGroq(
     const content = json?.choices?.[0]?.message?.content;
     return typeof content === 'string' && content.trim() ? content.trim() : null;
   } catch (error) {
-    console.warn('[AnswerVerifier] Groq request failed:', error);
+    console.warn('[AnswerVerifier] LLM request failed:', error);
     return null;
   }
 }
@@ -90,8 +90,8 @@ export async function verifyAndMaybeReviseAnswer(input: VerificationInput): Prom
     return { answer: input.fallbackResponse, verified: false, revised: true, reason: 'fallback' };
   }
 
-  const review = await callGroq(
-    input.groqApiKey,
+  const review = await callLLM(
+    input.apiKey,
     input.model,
     [
       {
@@ -122,8 +122,8 @@ export async function verifyAndMaybeReviseAnswer(input: VerificationInput): Prom
     return { answer: input.answer, verified: true, revised: false, reason: 'supported' };
   }
 
-  const revision = await callGroq(
-    input.groqApiKey,
+  const revision = await callLLM(
+    input.apiKey,
     input.model,
     [
       {

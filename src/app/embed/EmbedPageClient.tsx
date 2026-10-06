@@ -1,6 +1,8 @@
 'use client';
 
 import { useState, useEffect, useRef, useCallback } from 'react';
+import ReactMarkdown from 'react-markdown';
+import remarkGfm from 'remark-gfm';
 
 // ── Types ─────────────────────────────────────────────────────────────────
 interface Message {
@@ -427,6 +429,53 @@ export default function EmbedPageClient({ botId }: { botId: string }) {
           animation: bb-fadein 0.18s ease both;
         }
 
+        /* ── Markdown inside bot messages ──────────────────────────────── */
+        .bb-msg.bot p { margin: 0 0 0.5em 0; }
+        .bb-msg.bot p:last-child { margin-bottom: 0; }
+        .bb-msg.bot ul, .bb-msg.bot ol {
+          margin: 0.4em 0; padding-left: 1.3em;
+        }
+        .bb-msg.bot li { margin: 0.15em 0; }
+        .bb-msg.bot li > p { margin: 0; }
+        .bb-msg.bot strong { font-weight: 600; }
+        .bb-msg.bot em { font-style: italic; }
+        .bb-msg.bot code {
+          background: rgba(0,0,0,0.08); padding: 1px 5px;
+          border-radius: 4px; font-size: 0.82em;
+          font-family: 'SF Mono', 'Fira Code', 'Consolas', monospace;
+        }
+        .bb-msg.bot pre {
+          background: rgba(0,0,0,0.08); padding: 10px 12px;
+          border-radius: 8px; overflow-x: auto;
+          margin: 0.5em 0; font-size: 0.82em;
+        }
+        .bb-msg.bot pre code {
+          background: none; padding: 0; border-radius: 0;
+        }
+        .bb-msg.bot h1, .bb-msg.bot h2, .bb-msg.bot h3 {
+          margin: 0.6em 0 0.3em 0; font-weight: 600; line-height: 1.3;
+        }
+        .bb-msg.bot h1 { font-size: 1.1em; }
+        .bb-msg.bot h2 { font-size: 1.02em; }
+        .bb-msg.bot h3 { font-size: 0.95em; }
+        .bb-msg.bot table {
+          border-collapse: collapse; margin: 0.5em 0;
+          font-size: 0.82em; width: 100%;
+        }
+        .bb-msg.bot th, .bb-msg.bot td {
+          border: 1px solid rgba(0,0,0,0.12);
+          padding: 4px 8px; text-align: left;
+        }
+        .bb-msg.bot th { background: rgba(0,0,0,0.06); font-weight: 600; }
+        .bb-msg.bot a {
+          color: ${primaryColor}; text-decoration: underline;
+        }
+        .bb-msg.bot blockquote {
+          border-left: 3px solid rgba(0,0,0,0.15);
+          margin: 0.4em 0; padding: 2px 10px;
+          color: inherit; opacity: 0.85;
+        }
+
         /* ── Feedback buttons ────────────────────────────────────────────── */
         .bb-feedback {
           display: flex; gap: 4px; margin-top: 4px; margin-left: 2px;
@@ -586,7 +635,13 @@ export default function EmbedPageClient({ botId }: { botId: string }) {
               return (
                 <div key={msg.id} className={`bb-msg-wrapper ${msg.sender}`}>
                   <div className={`bb-msg ${msg.sender}`}>
-                    {msg.text}
+                    {msg.sender === 'bot' ? (
+                      <ReactMarkdown remarkPlugins={[remarkGfm]}>
+                        {msg.text}
+                      </ReactMarkdown>
+                    ) : (
+                      msg.text
+                    )}
                   </div>
                   {/* Feedback buttons — only on bot messages, not the initial greeting */}
                   {msg.sender === 'bot' && msg.id !== 'init' && (
