@@ -23,10 +23,11 @@ export async function GET(req: NextRequest, { params }: RouteParams) {
       .from('bots')
       .select('id')
       .eq('id', botId)
+      .eq('user_id', user.id)
       .single();
 
     if (botErr || !bot) {
-      return NextResponse.json({ error: 'Unauthorized or Bot not found' }, { status: 403 });
+      return NextResponse.json({ error: 'Bot not found' }, { status: 404 });
     }
 
     // 1. Total sessions count

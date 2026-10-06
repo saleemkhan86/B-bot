@@ -1,5 +1,6 @@
 import { NextResponse } from 'next/server';
 import { createClient } from '@supabase/supabase-js';
+import { createClient as createServerClient } from '@/utils/supabase/server';
 
 export const dynamic = 'force-dynamic';
 
@@ -27,6 +28,26 @@ export async function GET(
 
     if (!botId) {
       return NextResponse.json({ error: 'Missing botId parameter' }, { status: 400, headers: corsHeaders });
+    }
+
+    // Authenticate user and verify ownership
+    const supabase = await createServerClient();
+    const { data: { user } } = await supabase.auth.getUser();
+
+    if (!user) {
+      return NextResponse.json({ error: 'Unauthorized' }, { status: 401, headers: corsHeaders });
+    }
+
+    // Verify bot ownership
+    const { data: bot, error: botErr } = await supabase
+      .from('bots')
+      .select('id')
+      .eq('id', botId)
+      .eq('user_id', user.id)
+      .single();
+
+    if (botErr || !bot) {
+      return NextResponse.json({ error: 'Bot not found' }, { status: 404, headers: corsHeaders });
     }
 
     const url = process.env.NEXT_PUBLIC_SUPABASE_URL;

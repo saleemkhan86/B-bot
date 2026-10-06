@@ -48,6 +48,13 @@ import {
   Sun,
   Moon,
   Upload,
+  Save,
+  Pen,
+  Phone,
+  Building2,
+  Briefcase,
+  Globe,
+  Loader2,
 } from "lucide-react";
 
 import { PLAN_CONFIGS, getPlanConfig, PlanTier } from "@/config/plans";
@@ -163,9 +170,18 @@ export default function Dashboard() {
   const [checkoutLoading, setCheckoutLoading] = useState(false);
   const [loading, setLoading] = useState(true);
   const [fullName, setFullName] = useState("");
-  const [dob, setDob] = useState("");
-  const [updatingProfile, setUpdatingProfile] = useState(false);
+  const [profileLoading, setProfileLoading] = useState(false);
+  const [profileSaving, setProfileSaving] = useState(false);
+  const [profileEditing, setProfileEditing] = useState(false);
   const [profileMessage, setProfileMessage] = useState<{ type: "success" | "error"; text: string } | null>(null);
+  const [profileForm, setProfileForm] = useState({
+    full_name: "",
+    phone: "",
+    company: "",
+    job_title: "",
+    country: "",
+  });
+  const [profileEmail, setProfileEmail] = useState("");
 
   // Layout & Active Bot State
   const [activeTab, setActiveTab] = useState<Tab>("overview");
@@ -300,7 +316,26 @@ export default function Dashboard() {
 
         setUser(user);
         setFullName(user.user_metadata?.full_name || "");
-        setDob(user.user_metadata?.date_of_birth || "");
+        setProfileEmail(user.email || "");
+
+        // Fetch user profile from database
+        try {
+          const profileRes = await fetch("/api/user/profile");
+          const profileData = await profileRes.json();
+          if (profileRes.ok && profileData.profile) {
+            const p = profileData.profile;
+            setProfileForm({
+              full_name: p.full_name || "",
+              phone: p.phone || "",
+              company: p.company || "",
+              job_title: p.job_title || "",
+              country: p.country || "",
+            });
+            if (p.full_name) setFullName(p.full_name);
+          }
+        } catch (profileErr) {
+          console.warn("Error loading profile:", profileErr);
+        }
 
         // Fetch user bots
         const res = await fetch("/api/bots");
@@ -616,23 +651,96 @@ export default function Dashboard() {
     }
   };
 
-  // Update User Profile
-  const handleUpdateProfile = async (e: React.FormEvent) => {
+  // Save profile
+  const handleSaveProfile = async (e: React.FormEvent) => {
     e.preventDefault();
-    setUpdatingProfile(true);
+    if (profileSaving) return;
+    setProfileSaving(true);
     setProfileMessage(null);
-    try {
-      const { error } = await supabaseRef.auth.updateUser({
-        data: { full_name: fullName, date_of_birth: dob }
-      });
-      if (error) throw error;
-      setProfileMessage({ type: "success", text: "Profile updated successfully!" });
-    } catch (err: unknown) {
-      const error = err as Error;
-      setProfileMessage({ type: "error", text: error.message || "Failed to update profile." });
-    } finally {
-      setUpdatingProfile(false);
+
+    const trimmedName = profileForm.full_name.trim();
+    if (!trimmedName) {
+      setProfileMessage({ type: "error", text: "Full name is required." });
+      setProfileSaving(false);
+      return;
     }
+    if (trimmedName.length > 200) {
+      setProfileMessage({ type: "error", text: "Name must be under 200 characters." });
+      setProfileSaving(false);
+      return;
+    }
+    if (profileForm.phone.trim() && profileForm.phone.trim().length > 30) {
+      setProfileMessage({ type: "error", text: "Phone number is too long." });
+      setProfileSaving(false);
+      return;
+    }
+    if (profileForm.company.trim().length > 200) {
+      setProfileMessage({ type: "error", text: "Company name is too long." });
+      setProfileSaving(false);
+      return;
+    }
+    if (profileForm.job_title.trim().length > 200) {
+      setProfileMessage({ type: "error", text: "Job title is too long." });
+      setProfileSaving(false);
+      return;
+    }
+    if (profileForm.country.trim().length > 100) {
+      setProfileMessage({ type: "error", text: "Country name is too long." });
+      setProfileSaving(false);
+      return;
+    }
+
+    try {
+      const res = await fetch("/api/user/profile", {
+        method: "PUT",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify(profileForm),
+      });
+      const data = await res.json();
+
+      if (!res.ok || data.error) {
+        setProfileMessage({ type: "error", text: data.error || "Failed to save profile." });
+      } else {
+        const p = data.profile;
+        setProfileForm({
+          full_name: p.full_name || "",
+          phone: p.phone || "",
+          company: p.company || "",
+          job_title: p.job_title || "",
+          country: p.country || "",
+        });
+        if (p.full_name) setFullName(p.full_name);
+        setProfileEditing(false);
+        setProfileMessage({ type: "success", text: "Profile saved successfully." });
+      }
+    } catch (err: unknown) {
+      const msg = err instanceof Error ? err.message : "Failed to save profile.";
+      setProfileMessage({ type: "error", text: msg });
+    } finally {
+      setProfileSaving(false);
+    }
+  };
+
+  // Cancel editing — discard unsaved changes
+  const handleCancelProfileEdit = () => {
+    // Re-fetch from server to restore saved values
+    fetch("/api/user/profile")
+      .then((r) => r.json())
+      .then((data) => {
+        if (data.profile) {
+          const p = data.profile;
+          setProfileForm({
+            full_name: p.full_name || "",
+            phone: p.phone || "",
+            company: p.company || "",
+            job_title: p.job_title || "",
+            country: p.country || "",
+          });
+        }
+      })
+      .catch(() => {});
+    setProfileEditing(false);
+    setProfileMessage(null);
   };
 
   // Logout
@@ -822,11 +930,11 @@ export default function Dashboard() {
           <div className="flex items-center justify-between px-2 py-1.5">
             <div className="flex items-center space-x-3 min-w-0">
               <div className="w-8 h-8 rounded-full bg-indigo-600 flex items-center justify-center text-white font-medium text-xs flex-shrink-0">
-                {(user?.user_metadata?.full_name || user?.email || "U").substring(0, 2).toUpperCase()}
+                {(fullName || user?.email || "U").substring(0, 2).toUpperCase()}
               </div>
               <div className="flex flex-col min-w-0">
                 <span className="text-sm font-medium text-gray-900 dark:text-white truncate">
-                  {user?.user_metadata?.full_name || "User"}
+                  {fullName || "User"}
                 </span>
                 <span className="text-xs text-gray-500 dark:text-gray-400 truncate">
                   {user?.email}
@@ -2221,6 +2329,220 @@ export default function Dashboard() {
 </script>
 <script src="https://fawzbot11.netlify.app/widget.js" async></script>`}
                   </code>
+                </div>
+              </div>
+            </div>
+          )}
+
+          {/* ── Account Settings Tab ── */}
+          {activeTab === "account" && (
+            <div className="space-y-6">
+              <div>
+                <h1 className="text-2xl font-bold text-gray-900 dark:text-white">Account Settings</h1>
+                <p className="text-sm text-gray-500 dark:text-gray-400 mt-1">Manage your personal information and account preferences.</p>
+              </div>
+
+              {/* Personal Information Card */}
+              <div className="bg-white dark:bg-[#111] rounded-2xl border border-gray-100 dark:border-gray-800/80 shadow-sm">
+                <div className="flex items-center justify-between px-6 py-4 border-b border-gray-100 dark:border-gray-800/80">
+                  <div className="flex items-center gap-3">
+                    <div className="w-9 h-9 rounded-xl bg-indigo-50 dark:bg-indigo-500/10 flex items-center justify-center">
+                      <User className="w-4.5 h-4.5 text-indigo-600 dark:text-indigo-400" />
+                    </div>
+                    <div>
+                      <h2 className="text-base font-semibold text-gray-900 dark:text-white">Personal Information</h2>
+                      <p className="text-xs text-gray-500 dark:text-gray-400">Update your name, contact, and business details.</p>
+                    </div>
+                  </div>
+                  {!profileEditing && (
+                    <button
+                      onClick={() => setProfileEditing(true)}
+                      className="inline-flex items-center gap-1.5 px-3.5 py-1.5 rounded-lg text-xs font-semibold text-indigo-600 dark:text-indigo-400 bg-indigo-50 dark:bg-indigo-500/10 border border-indigo-500/20 hover:bg-indigo-100 dark:hover:bg-indigo-500/20 transition-colors cursor-pointer"
+                    >
+                      <Pen className="w-3.5 h-3.5" />
+                      Edit
+                    </button>
+                  )}
+                </div>
+
+                <div className="p-6">
+                  {profileMessage && (
+                    <div className={`mb-5 p-3.5 rounded-xl text-sm font-medium ${
+                      profileMessage.type === "success"
+                        ? "bg-emerald-500/10 border border-emerald-500/30 text-emerald-400"
+                        : "bg-rose-500/10 border border-rose-500/30 text-rose-400"
+                    }`}>
+                      {profileMessage.text}
+                    </div>
+                  )}
+
+                  {profileEditing ? (
+                    <form onSubmit={handleSaveProfile} className="space-y-5">
+                      <div className="grid grid-cols-1 md:grid-cols-2 gap-5">
+                        {/* Full Name */}
+                        <div>
+                          <label className="block text-sm font-medium text-gray-700 dark:text-gray-300 mb-1.5">
+                            Full name <span className="text-rose-400">*</span>
+                          </label>
+                          <input
+                            type="text"
+                            required
+                            maxLength={200}
+                            value={profileForm.full_name}
+                            onChange={(e) => setProfileForm((f) => ({ ...f, full_name: e.target.value }))}
+                            placeholder="John Doe"
+                            className="w-full px-3.5 py-2.5 rounded-xl border border-gray-200 dark:border-gray-700 bg-gray-50 dark:bg-gray-900/80 text-gray-900 dark:text-white text-sm focus:outline-none focus:ring-2 focus:ring-indigo-500"
+                          />
+                        </div>
+
+                        {/* Phone */}
+                        <div>
+                          <label className="block text-sm font-medium text-gray-700 dark:text-gray-300 mb-1.5">
+                            Phone number
+                          </label>
+                          <div className="relative">
+                            <Phone className="absolute left-3 top-1/2 -translate-y-1/2 w-4 h-4 text-gray-400" />
+                            <input
+                              type="tel"
+                              maxLength={30}
+                              value={profileForm.phone}
+                              onChange={(e) => setProfileForm((f) => ({ ...f, phone: e.target.value }))}
+                              placeholder="+1 (555) 000-0000"
+                              className="w-full pl-10 pr-3.5 py-2.5 rounded-xl border border-gray-200 dark:border-gray-700 bg-gray-50 dark:bg-gray-900/80 text-gray-900 dark:text-white text-sm focus:outline-none focus:ring-2 focus:ring-indigo-500"
+                            />
+                          </div>
+                        </div>
+
+                        {/* Company */}
+                        <div>
+                          <label className="block text-sm font-medium text-gray-700 dark:text-gray-300 mb-1.5">
+                            Company / Business
+                          </label>
+                          <div className="relative">
+                            <Building2 className="absolute left-3 top-1/2 -translate-y-1/2 w-4 h-4 text-gray-400" />
+                            <input
+                              type="text"
+                              maxLength={200}
+                              value={profileForm.company}
+                              onChange={(e) => setProfileForm((f) => ({ ...f, company: e.target.value }))}
+                              placeholder="Acme Inc."
+                              className="w-full pl-10 pr-3.5 py-2.5 rounded-xl border border-gray-200 dark:border-gray-700 bg-gray-50 dark:bg-gray-900/80 text-gray-900 dark:text-white text-sm focus:outline-none focus:ring-2 focus:ring-indigo-500"
+                            />
+                          </div>
+                        </div>
+
+                        {/* Job Title */}
+                        <div>
+                          <label className="block text-sm font-medium text-gray-700 dark:text-gray-300 mb-1.5">
+                            Job title / Role
+                          </label>
+                          <div className="relative">
+                            <Briefcase className="absolute left-3 top-1/2 -translate-y-1/2 w-4 h-4 text-gray-400" />
+                            <input
+                              type="text"
+                              maxLength={200}
+                              value={profileForm.job_title}
+                              onChange={(e) => setProfileForm((f) => ({ ...f, job_title: e.target.value }))}
+                              placeholder="Product Manager"
+                              className="w-full pl-10 pr-3.5 py-2.5 rounded-xl border border-gray-200 dark:border-gray-700 bg-gray-50 dark:bg-gray-900/80 text-gray-900 dark:text-white text-sm focus:outline-none focus:ring-2 focus:ring-indigo-500"
+                            />
+                          </div>
+                        </div>
+
+                        {/* Country */}
+                        <div>
+                          <label className="block text-sm font-medium text-gray-700 dark:text-gray-300 mb-1.5">
+                            Country
+                          </label>
+                          <div className="relative">
+                            <Globe className="absolute left-3 top-1/2 -translate-y-1/2 w-4 h-4 text-gray-400" />
+                            <input
+                              type="text"
+                              maxLength={100}
+                              value={profileForm.country}
+                              onChange={(e) => setProfileForm((f) => ({ ...f, country: e.target.value }))}
+                              placeholder="United States"
+                              className="w-full pl-10 pr-3.5 py-2.5 rounded-xl border border-gray-200 dark:border-gray-700 bg-gray-50 dark:bg-gray-900/80 text-gray-900 dark:text-white text-sm focus:outline-none focus:ring-2 focus:ring-indigo-500"
+                            />
+                          </div>
+                        </div>
+
+                        {/* Email (read-only) */}
+                        <div>
+                          <label className="block text-sm font-medium text-gray-700 dark:text-gray-300 mb-1.5">
+                            Email address
+                          </label>
+                          <div className="relative">
+                            <Mail className="absolute left-3 top-1/2 -translate-y-1/2 w-4 h-4 text-gray-400" />
+                            <input
+                              type="email"
+                              value={profileEmail}
+                              disabled
+                              className="w-full pl-10 pr-3.5 py-2.5 rounded-xl border border-gray-200 dark:border-gray-700 bg-gray-100 dark:bg-gray-800/50 text-gray-500 dark:text-gray-500 text-sm cursor-not-allowed"
+                            />
+                          </div>
+                          <p className="text-xs text-gray-400 dark:text-gray-500 mt-1">Email is managed by your sign-in provider and cannot be changed here.</p>
+                        </div>
+                      </div>
+
+                      {/* Actions */}
+                      <div className="flex items-center gap-3 pt-2">
+                        <button
+                          type="submit"
+                          disabled={profileSaving}
+                          className="inline-flex items-center gap-2 px-5 py-2.5 rounded-xl bg-indigo-600 hover:bg-indigo-700 text-white text-sm font-semibold transition-colors disabled:opacity-50 cursor-pointer"
+                        >
+                          {profileSaving ? (
+                            <>
+                              <Loader2 className="w-4 h-4 animate-spin" />
+                              Saving…
+                            </>
+                          ) : (
+                            <>
+                              <Save className="w-4 h-4" />
+                              Save Changes
+                            </>
+                          )}
+                        </button>
+                        <button
+                          type="button"
+                          onClick={handleCancelProfileEdit}
+                          disabled={profileSaving}
+                          className="px-5 py-2.5 rounded-xl border border-gray-200 dark:border-gray-700 text-gray-600 dark:text-gray-400 text-sm font-semibold hover:bg-gray-50 dark:hover:bg-gray-800/50 transition-colors disabled:opacity-50 cursor-pointer"
+                        >
+                          Cancel
+                        </button>
+                      </div>
+                    </form>
+                  ) : (
+                    /* Read-only view */
+                    <div className="grid grid-cols-1 md:grid-cols-2 gap-5">
+                      <div>
+                        <p className="text-xs font-medium text-gray-500 dark:text-gray-400 uppercase tracking-wide mb-1">Full name</p>
+                        <p className="text-sm text-gray-900 dark:text-white">{profileForm.full_name || "—"}</p>
+                      </div>
+                      <div>
+                        <p className="text-xs font-medium text-gray-500 dark:text-gray-400 uppercase tracking-wide mb-1">Phone number</p>
+                        <p className="text-sm text-gray-900 dark:text-white">{profileForm.phone || "—"}</p>
+                      </div>
+                      <div>
+                        <p className="text-xs font-medium text-gray-500 dark:text-gray-400 uppercase tracking-wide mb-1">Company / Business</p>
+                        <p className="text-sm text-gray-900 dark:text-white">{profileForm.company || "—"}</p>
+                      </div>
+                      <div>
+                        <p className="text-xs font-medium text-gray-500 dark:text-gray-400 uppercase tracking-wide mb-1">Job title / Role</p>
+                        <p className="text-sm text-gray-900 dark:text-white">{profileForm.job_title || "—"}</p>
+                      </div>
+                      <div>
+                        <p className="text-xs font-medium text-gray-500 dark:text-gray-400 uppercase tracking-wide mb-1">Country</p>
+                        <p className="text-sm text-gray-900 dark:text-white">{profileForm.country || "—"}</p>
+                      </div>
+                      <div>
+                        <p className="text-xs font-medium text-gray-500 dark:text-gray-400 uppercase tracking-wide mb-1">Email address</p>
+                        <p className="text-sm text-gray-900 dark:text-white">{profileEmail || "—"}</p>
+                      </div>
+                    </div>
+                  )}
                 </div>
               </div>
             </div>

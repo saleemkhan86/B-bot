@@ -126,6 +126,21 @@ export async function POST(req: Request) {
       );
     }
 
+    // Verify bot ownership
+    const { data: bot, error: botErr } = await authSupabase
+      .from('bots')
+      .select('id')
+      .eq('id', botId)
+      .eq('user_id', user.id)
+      .single();
+
+    if (botErr || !bot) {
+      return NextResponse.json(
+        { error: 'Bot not found or you do not have permission to upload to this bot.' },
+        { status: 404, headers: corsHeaders }
+      );
+    }
+
     // ── 2. Create Service Role client to bypass RLS ─────────────────────────
     const supabaseAdminKey = process.env.SUPABASE_SERVICE_ROLE_KEY || 
                               process.env.NEXT_PUBLIC_SUPABASE_ANON_KEY || 

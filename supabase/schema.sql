@@ -12,6 +12,11 @@ CREATE TABLE IF NOT EXISTS public.users (
     id UUID REFERENCES auth.users(id) ON DELETE CASCADE NOT NULL PRIMARY KEY,
     email TEXT,
     plan TEXT DEFAULT 'pro' NOT NULL, -- 'free' or 'pro' (Pro plan allows up to 2 bots)
+    full_name TEXT,
+    phone TEXT,
+    company TEXT,
+    job_title TEXT,
+    country TEXT,
     created_at TIMESTAMP WITH TIME ZONE DEFAULT timezone('utc'::text, now()) NOT NULL
 );
 

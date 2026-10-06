@@ -3,6 +3,8 @@ export type IntentType =
   | 'THANKS'
   | 'GOODBYE'
   | 'ACKNOWLEDGEMENT'
+  | 'CONFUSION'
+  | 'CAPABILITIES'
   | 'BOT_IDENTITY'
   | 'HUMAN_HANDOFF'
   | 'BUSINESS_KNOWLEDGE'
@@ -89,6 +91,34 @@ export function classifyIntent(
     return {
       intent: 'ACKNOWLEDGEMENT',
       fastReply: `👍`,
+      isMultiQuestion: false,
+      subQueries: [rawMessage],
+    };
+  }
+
+  // 5b. Confusion / clarification requests (conversational, not business)
+  if (
+    /^(i'?m confused|i don'?t understand|what do you mean|explain|can you explain|that'?s confusing|i'?m lost|help me understand)\b/i.test(
+      cleanMsg
+    )
+  ) {
+    return {
+      intent: 'CONFUSION',
+      fastReply: `No worries! 😊 What can I help you figure out? Feel free to ask about our plans, features, pricing, or anything else.`,
+      isMultiQuestion: false,
+      subQueries: [rawMessage],
+    };
+  }
+
+  // 5c. Meta-questions about capabilities (shouldn't trigger RAG)
+  if (
+    /^(what can you help me with|what can you do|what do you do|how can you help|what are your capabilities|what are you capable of|tell me about yourself|what services do you offer)\??$/i.test(
+      cleanMsg
+    )
+  ) {
+    return {
+      intent: 'CAPABILITIES',
+      fastReply: `I can help you with questions about ${businessName}'s plans, pricing, features, setup, and support. What would you like to know?`,
       isMultiQuestion: false,
       subQueries: [rawMessage],
     };
