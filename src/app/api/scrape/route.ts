@@ -1,5 +1,7 @@
 import { NextResponse } from 'next/server';
 import { createClient } from '@supabase/supabase-js';
+import { createClient as createAuthClient } from '@/utils/supabase/server';
+import { resolveBotAccess } from '@/utils/access';
 import { createIngestionJob, runIngestionPipeline } from '@/utils/rag/ingestion';
 
 export const dynamic = 'force-dynamic';
@@ -109,6 +111,25 @@ export async function POST(req: Request) {
     } catch {
       console.warn('[SCRAPE] Invalid URL format:', targetUrl, diag);
       return NextResponse.json({ error: 'Invalid URL format provided.' }, { status: 400, headers: corsHeaders });
+    }
+
+    // ── Authorization: scraping feeds bot knowledge, owner-only ──
+    const authSupabase = await createAuthClient();
+    const { data: { user: authUser } } = await authSupabase.auth.getUser();
+
+    if (!authUser) {
+      console.warn('[SCRAPE] Unauthenticated request rejected', diag);
+      return NextResponse.json({ error: 'Unauthorized. Please log in.' }, { status: 401, headers: corsHeaders });
+    }
+
+    const botAccess = await resolveBotAccess(targetBotId, authUser.id);
+    if (!botAccess) {
+      console.warn('[SCRAPE] Bot access denied:', targetBotId, diag);
+      return NextResponse.json({ error: 'Bot not found. Verify the bot ID and try again.' }, { status: 404, headers: corsHeaders });
+    }
+    if (botAccess.role !== 'owner') {
+      console.warn('[SCRAPE] Non-owner blocked from ingestion:', targetBotId, diag);
+      return NextResponse.json({ error: 'Only the workspace owner can update bot knowledge.' }, { status: 403, headers: corsHeaders });
     }
 
     const adminDb = makeAdminDb();

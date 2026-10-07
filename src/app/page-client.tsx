@@ -55,6 +55,8 @@ import {
   Briefcase,
   Globe,
   Loader2,
+  Users,
+  UserPlus,
 } from "lucide-react";
 
 import { PLAN_CONFIGS, getPlanConfig, PlanTier } from "@/config/plans";
@@ -81,6 +83,18 @@ interface BotRecord {
   launcher_style?: string;
   remove_branding?: boolean;
   created_at: string;
+  access_role?: "owner" | "agent";
+}
+
+interface TeamMember {
+  id: string;
+  owner_id: string;
+  user_id: string;
+  email: string;
+  role: string;
+  status: "pending" | "accepted" | "revoked";
+  invited_at: string;
+  accepted_at: string | null;
 }
 
 interface HistoryPoint {
@@ -191,6 +205,14 @@ export default function Dashboard() {
   const [bots, setBots] = useState<BotRecord[]>([]);
   const [currentBotId, setCurrentBotId] = useState<string>("");
   const [currentBot, setCurrentBot] = useState<BotRecord | null>(null);
+
+  // Team Access State (invite-only Agent role)
+  const [memberships, setMemberships] = useState<{ id: string; owner_id: string; role: string; status: string }[]>([]);
+  const [teamMembers, setTeamMembers] = useState<TeamMember[] | null>(null);
+  const [teamLoading, setTeamLoading] = useState(false);
+  const [inviteEmail, setInviteEmail] = useState("");
+  const [inviting, setInviting] = useState(false);
+  const [teamMessage, setTeamMessage] = useState<{ type: "success" | "error"; text: string } | null>(null);
 
   // New Bot Modal State
   const [showCreateModal, setShowCreateModal] = useState(false);
@@ -348,6 +370,7 @@ export default function Dashboard() {
         if (responseOk(data)) {
           setBots(data.bots || []);
           if (data.userPlan) setUserPlan(data.userPlan);
+          if (Array.isArray(data.memberships)) setMemberships(data.memberships);
           if (data.bots && data.bots.length > 0) {
             setCurrentBotId(data.bots[0].id);
             setCurrentBot(data.bots[0]);
@@ -396,7 +419,7 @@ export default function Dashboard() {
       const data = await res.json();
       if (responseOk(data) && data.bot) {
         const b = data.bot;
-        setCurrentBot(b);
+        setCurrentBot({ ...b, access_role: data.access_role ?? b.access_role });
         setFactoryForm({
           name: b.name || "",
           system_prompt: b.system_prompt || "You are a helpful AI customer support assistant.",
@@ -521,6 +544,90 @@ export default function Dashboard() {
       loadLeads(currentBotId);
     }
   }, [currentBotId, loadBotDetails, loadAnalytics, loadLogs, loadLeads]);
+
+  // ── Team Access Derivations ──────────────────────────────────────────────
+  const ownedBots = bots.filter((b) => (b.access_role ?? "owner") === "owner");
+  const agentOnly = memberships.length > 0 && ownedBots.length === 0;
+  const activeBotRecord = bots.find((b) => b.id === currentBotId);
+  const currentBotIsAgent = (activeBotRecord?.access_role ?? currentBot?.access_role) === "agent";
+
+  // Owner-only tabs are unreachable while an agent-workspace bot is selected.
+  useEffect(() => {
+    if (currentBotIsAgent && (activeTab === "factory" || activeTab === "design" || activeTab === "settings")) {
+      setActiveTab("overview");
+    }
+  }, [currentBotIsAgent, activeTab]);
+
+  // ── Team Members Management (owner only) ─────────────────────────────────
+  const loadTeamMembers = useCallback(async () => {
+    setTeamLoading(true);
+    try {
+      const res = await fetch("/api/team");
+      const data = await res.json();
+      if (res.ok && Array.isArray(data.members)) {
+        setTeamMembers(data.members);
+      } else {
+        setTeamMessage({ type: "error", text: data.error || "Failed to load team members." });
+      }
+    } catch {
+      setTeamMessage({ type: "error", text: "Failed to load team members." });
+    } finally {
+      setTeamLoading(false);
+    }
+  }, []);
+
+  useEffect(() => {
+    if (user && !agentOnly && activeTab === "account" && teamMembers === null && !teamLoading) {
+      loadTeamMembers();
+    }
+  }, [user, agentOnly, activeTab, teamMembers, teamLoading, loadTeamMembers]);
+
+  const handleInviteMember = async (e: React.FormEvent) => {
+    e.preventDefault();
+    setInviting(true);
+    setTeamMessage(null);
+    try {
+      const res = await fetch("/api/team", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ email: inviteEmail.trim() }),
+      });
+      const data = await res.json();
+      if (!res.ok || data.error) {
+        setTeamMessage({ type: "error", text: data.error || "Failed to send invitation." });
+        return;
+      }
+      setTeamMessage({
+        type: "success",
+        text: data.resent
+          ? `Invitation re-sent to ${inviteEmail.trim()}.`
+          : `Invitation sent to ${inviteEmail.trim()} with the Agent role.`,
+      });
+      setInviteEmail("");
+      await loadTeamMembers();
+    } catch {
+      setTeamMessage({ type: "error", text: "Failed to send invitation." });
+    } finally {
+      setInviting(false);
+    }
+  };
+
+  const handleRemoveMember = async (member: TeamMember) => {
+    if (!window.confirm(`Revoke ${member.email}'s access? They will immediately lose access to this workspace.`)) return;
+    setTeamMessage(null);
+    try {
+      const res = await fetch(`/api/team/${member.id}`, { method: "DELETE" });
+      const data = await res.json();
+      if (!res.ok || data.error) {
+        setTeamMessage({ type: "error", text: data.error || "Failed to revoke access." });
+        return;
+      }
+      setTeamMessage({ type: "success", text: `${member.email}'s access has been revoked.` });
+      await loadTeamMembers();
+    } catch {
+      setTeamMessage({ type: "error", text: "Failed to revoke access." });
+    }
+  };
 
   // ── Handlers ─────────────────────────────────────────────────────────────
 
@@ -844,6 +951,11 @@ export default function Dashboard() {
     { id: "account" as Tab, name: "Account Settings", icon: User },
   ];
 
+  // Agents only see conversation/lead tabs for the owner's workspace.
+  const visibleNavigation = currentBotIsAgent
+    ? navigation.filter((n) => n.id !== "factory" && n.id !== "design" && n.id !== "settings")
+    : navigation;
+
   if (loading) {
     return (
       <div className="min-h-screen bg-gray-950 flex flex-col items-center justify-center p-4">
@@ -858,7 +970,7 @@ export default function Dashboard() {
   const activePlanConfig = getPlanConfig(userPlan);
   const isApexPlan = userPlan?.toLowerCase() === "apex";
   const isStarterPlan = userPlan?.toLowerCase() === "starter" || userPlan?.toLowerCase() === "pro";
-  const isMaxBotsReached = bots.length >= activePlanConfig.maxBots;
+  const isMaxBotsReached = ownedBots.length >= activePlanConfig.maxBots;
 
   return (
     <div className="flex h-screen overflow-hidden bg-gray-50 dark:bg-[#0a0a0a] text-gray-900 dark:text-gray-100">
@@ -873,7 +985,7 @@ export default function Dashboard() {
             <div>
               <span className="text-lg font-bold text-gray-900 dark:text-white leading-none block">B.bot</span>
               <span className="text-[10px] uppercase tracking-wider font-semibold text-indigo-600 dark:text-indigo-400">
-                {userPlan ? `${userPlan.toUpperCase()} PLAN` : "TRY IT PLAN"}
+                {agentOnly ? "AGENT ACCESS" : userPlan ? `${userPlan.toUpperCase()} PLAN` : "TRY IT PLAN"}
               </span>
             </div>
           </div>
@@ -899,16 +1011,18 @@ export default function Dashboard() {
                   {b.name || `Assistant ${b.id.slice(0, 6)}`}
                 </option>
               ))}
-              <option value="NEW_BOT" className="text-indigo-600 font-semibold" disabled={isMaxBotsReached}>
-                {isMaxBotsReached ? `Limit Reached (${bots.length}/${activePlanConfig.maxBots})` : `+ Create New Bot (Max ${activePlanConfig.maxBots})`}
-              </option>
+              {!agentOnly && (
+                <option value="NEW_BOT" className="text-indigo-600 font-semibold" disabled={isMaxBotsReached}>
+                  {isMaxBotsReached ? `Limit Reached (${ownedBots.length}/${activePlanConfig.maxBots})` : `+ Create New Bot (Max ${activePlanConfig.maxBots})`}
+                </option>
+              )}
             </select>
             <ChevronDown className="w-4 h-4 text-gray-400 absolute right-3 top-3 pointer-events-none" />
           </div>
         </div>
         
         <nav className="flex-1 px-4 py-4 space-y-1.5 overflow-y-auto">
-          {navigation.map((item) => {
+          {visibleNavigation.map((item) => {
             const isActive = activeTab === item.id;
             const Icon = item.icon;
             return (
@@ -975,7 +1089,7 @@ export default function Dashboard() {
               </button>
             </div>
             <nav className="flex-1 space-y-2">
-              {navigation.map((item) => (
+              {visibleNavigation.map((item) => (
                 <button
                   key={item.id}
                   onClick={() => {
@@ -1108,6 +1222,7 @@ export default function Dashboard() {
                   </div>
                 </div>
 
+                {!agentOnly && (
                 <div className="bg-white dark:bg-[#111] p-6 rounded-2xl border border-gray-100 dark:border-gray-800/80 shadow-sm">
                   <div className="flex items-center justify-between mb-4">
                     <div className="w-12 h-12 rounded-xl bg-emerald-500/10 flex items-center justify-center">
@@ -1146,6 +1261,7 @@ export default function Dashboard() {
                     </div>
                   </div>
                 </div>
+                )}
               </div>
 
               {/* ── Graph Row: 4 Mini Sparkline Cards ──────────────────────── */}
@@ -1292,7 +1408,7 @@ export default function Dashboard() {
                     className="inline-flex items-center px-4 py-2.5 rounded-xl text-sm font-semibold text-white bg-indigo-600 hover:bg-indigo-700 disabled:bg-gray-500/40 disabled:cursor-not-allowed transition-colors shadow-sm cursor-pointer"
                   >
                     <Plus className="w-4 h-4 mr-2" />
-                    {isMaxBotsReached ? `Limit Reached (${bots.length}/${activePlanConfig.maxBots})` : `+ Create New Bot (Max ${activePlanConfig.maxBots})`}
+                    {isMaxBotsReached ? `Limit Reached (${ownedBots.length}/${activePlanConfig.maxBots})` : `+ Create New Bot (Max ${activePlanConfig.maxBots})`}
                   </button>
                   <button
                     onClick={() => {
@@ -1314,7 +1430,7 @@ export default function Dashboard() {
                 <div className="p-5 border-b border-gray-100 dark:border-gray-800/80 flex items-center justify-between">
                   <h2 className="text-lg font-semibold text-gray-900 dark:text-white flex items-center gap-2">
                     <Bot className="w-5 h-5 text-indigo-500" />
-                    Your AI Assistants ({bots.length} / {activePlanConfig.maxBots})
+                    Your AI Assistants ({ownedBots.length} / {activePlanConfig.maxBots})
                   </h2>
                 </div>
 
@@ -1330,7 +1446,7 @@ export default function Dashboard() {
                       </tr>
                     </thead>
                     <tbody className="divide-y divide-gray-100 dark:divide-gray-800/60">
-                      {bots.map((b) => {
+                      {ownedBots.map((b) => {
                         const isActive = b.id === currentBotId;
                         const isCopied = copiedBotId === b.id;
                         const isSynced = b.system_prompt && b.system_prompt.trim().length > 0;
@@ -2553,6 +2669,161 @@ export default function Dashboard() {
                   )}
                 </div>
               </div>
+
+              {/* Team Members Card (owner only) */}
+              {!agentOnly && (
+                <div className="bg-white dark:bg-[#111] rounded-2xl border border-gray-100 dark:border-gray-800/80 shadow-sm">
+                  <div className="flex items-center justify-between px-6 py-4 border-b border-gray-100 dark:border-gray-800/80">
+                    <div className="flex items-center gap-3">
+                      <div className="w-9 h-9 rounded-xl bg-indigo-50 dark:bg-indigo-500/10 flex items-center justify-center">
+                        <Users className="w-4.5 h-4.5 text-indigo-600 dark:text-indigo-400" />
+                      </div>
+                      <div>
+                        <h2 className="text-base font-semibold text-gray-900 dark:text-white">Team Members</h2>
+                        <p className="text-xs text-gray-500 dark:text-gray-400">Invite agents to view conversations, reply, and handle leads. Agents cannot change bot settings or manage the team.</p>
+                      </div>
+                    </div>
+                  </div>
+
+                  <div className="p-6 space-y-5">
+                    {teamMessage && (
+                      <div className={`p-3.5 rounded-xl text-sm font-medium ${
+                        teamMessage.type === "success"
+                          ? "bg-emerald-500/10 border border-emerald-500/30 text-emerald-400"
+                          : "bg-rose-500/10 border border-rose-500/30 text-rose-400"
+                      }`}>
+                        {teamMessage.text}
+                      </div>
+                    )}
+
+                    <form onSubmit={handleInviteMember} className="flex flex-col sm:flex-row gap-3">
+                      <div className="relative flex-1">
+                        <Mail className="absolute left-3 top-1/2 -translate-y-1/2 w-4 h-4 text-gray-400" />
+                        <input
+                          type="email"
+                          required
+                          value={inviteEmail}
+                          onChange={(e) => setInviteEmail(e.target.value)}
+                          placeholder="teammate@company.com"
+                          className="w-full pl-10 pr-3.5 py-2.5 rounded-xl border border-gray-200 dark:border-gray-700 bg-gray-50 dark:bg-gray-900/80 text-gray-900 dark:text-white text-sm focus:outline-none focus:ring-2 focus:ring-indigo-500"
+                        />
+                      </div>
+                      <button
+                        type="submit"
+                        disabled={inviting}
+                        className="inline-flex items-center justify-center gap-2 px-5 py-2.5 rounded-xl bg-indigo-600 hover:bg-indigo-700 text-white text-sm font-semibold transition-colors disabled:opacity-50 cursor-pointer"
+                      >
+                        {inviting ? <Loader2 className="w-4 h-4 animate-spin" /> : <UserPlus className="w-4 h-4" />}
+                        {inviting ? "Inviting…" : "Invite as Agent"}
+                      </button>
+                    </form>
+
+                    {teamLoading && teamMembers === null ? (
+                      <div className="flex items-center justify-center py-8 text-gray-400">
+                        <Loader2 className="w-5 h-5 animate-spin mr-2" />
+                        Loading team members…
+                      </div>
+                    ) : teamMembers && teamMembers.length > 0 ? (
+                      <div className="overflow-x-auto rounded-xl border border-gray-100 dark:border-gray-800">
+                        <table className="w-full text-left text-sm">
+                          <thead className="bg-gray-50 dark:bg-gray-900/60 text-xs font-semibold text-gray-400 uppercase tracking-wider border-b border-gray-100 dark:border-gray-800">
+                            <tr>
+                              <th className="py-3 px-4">Email</th>
+                              <th className="py-3 px-4">Role</th>
+                              <th className="py-3 px-4">Status</th>
+                              <th className="py-3 px-4">Invited</th>
+                              <th className="py-3 px-4 text-right">Actions</th>
+                            </tr>
+                          </thead>
+                          <tbody className="divide-y divide-gray-100 dark:divide-gray-800/60">
+                            {teamMembers.map((m) => (
+                              <tr key={m.id} className="hover:bg-gray-50/50 dark:hover:bg-gray-900/30 transition-colors">
+                                <td className="py-3.5 px-4 font-medium text-gray-900 dark:text-white">{m.email}</td>
+                                <td className="py-3.5 px-4">
+                                  <span className="inline-flex items-center px-2.5 py-1 rounded-full text-xs font-semibold bg-indigo-500/10 text-indigo-500 border border-indigo-500/20 capitalize">
+                                    {m.role}
+                                  </span>
+                                </td>
+                                <td className="py-3.5 px-4">
+                                  {m.status === "accepted" && (
+                                    <span className="inline-flex items-center px-2.5 py-1 rounded-full text-xs font-semibold bg-emerald-500/10 text-emerald-500 border border-emerald-500/20">Active</span>
+                                  )}
+                                  {m.status === "pending" && (
+                                    <span className="inline-flex items-center px-2.5 py-1 rounded-full text-xs font-semibold bg-amber-500/10 text-amber-500 border border-amber-500/20">Pending invite</span>
+                                  )}
+                                  {m.status === "revoked" && (
+                                    <span className="inline-flex items-center px-2.5 py-1 rounded-full text-xs font-semibold bg-rose-500/10 text-rose-500 border border-rose-500/20">Revoked</span>
+                                  )}
+                                </td>
+                                <td className="py-3.5 px-4 text-gray-500 dark:text-gray-400 text-xs">
+                                  {m.invited_at ? safeFormatDate(m.invited_at.slice(0, 10), { month: "short", day: "numeric", year: "numeric" }) : "—"}
+                                </td>
+                                <td className="py-3.5 px-4 text-right">
+                                  {m.status !== "revoked" ? (
+                                    <button
+                                      onClick={() => handleRemoveMember(m)}
+                                      className="inline-flex items-center px-3 py-1.5 rounded-lg text-xs font-bold text-rose-500 bg-rose-500/10 border border-rose-500/20 hover:bg-rose-500/20 transition-colors cursor-pointer"
+                                    >
+                                      <Trash2 className="w-3.5 h-3.5 mr-1" />
+                                      Remove
+                                    </button>
+                                  ) : (
+                                    <button
+                                      onClick={async () => {
+                                        setTeamMessage(null);
+                                        try {
+                                          const res = await fetch("/api/team", {
+                                            method: "POST",
+                                            headers: { "Content-Type": "application/json" },
+                                            body: JSON.stringify({ email: m.email }),
+                                          });
+                                          const data = await res.json();
+                                          if (!res.ok || data.error) {
+                                            setTeamMessage({ type: "error", text: data.error || "Failed to re-invite." });
+                                            return;
+                                          }
+                                          setTeamMessage({ type: "success", text: `Invitation re-sent to ${m.email}.` });
+                                          await loadTeamMembers();
+                                        } catch {
+                                          setTeamMessage({ type: "error", text: "Failed to re-invite." });
+                                        }
+                                      }}
+                                      className="inline-flex items-center px-3 py-1.5 rounded-lg text-xs font-bold text-indigo-500 bg-indigo-500/10 border border-indigo-500/20 hover:bg-indigo-500/20 transition-colors cursor-pointer"
+                                    >
+                                      <UserPlus className="w-3.5 h-3.5 mr-1" />
+                                      Re-invite
+                                    </button>
+                                  )}
+                                </td>
+                              </tr>
+                            ))}
+                          </tbody>
+                        </table>
+                      </div>
+                    ) : (
+                      <p className="text-sm text-gray-500 dark:text-gray-400 py-2">No team members yet. Invite a teammate above to give them Agent access.</p>
+                    )}
+                  </div>
+                </div>
+              )}
+
+              {/* Agent access notice (invited members only) */}
+              {agentOnly && (
+                <div className="bg-white dark:bg-[#111] rounded-2xl border border-gray-100 dark:border-gray-800/80 shadow-sm p-6">
+                  <div className="flex items-center gap-3">
+                    <div className="w-9 h-9 rounded-xl bg-indigo-50 dark:bg-indigo-500/10 flex items-center justify-center">
+                      <ShieldAlert className="w-4.5 h-4.5 text-indigo-600 dark:text-indigo-400" />
+                    </div>
+                    <div>
+                      <h2 className="text-base font-semibold text-gray-900 dark:text-white">Agent Access</h2>
+                      <p className="text-xs text-gray-500 dark:text-gray-400 mt-0.5">
+                        You are signed in as an invited Agent. You can view conversations, reply to visitors, and handle leads.
+                        Bot settings, knowledge, and team management are controlled by the workspace owner.
+                      </p>
+                    </div>
+                  </div>
+                </div>
+              )}
             </div>
           )}
 

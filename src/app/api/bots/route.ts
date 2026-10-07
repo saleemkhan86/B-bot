@@ -1,6 +1,8 @@
 import { NextRequest, NextResponse } from 'next/server';
 import { createClient } from '@/utils/supabase/server';
+import { supabaseAdmin } from '@/utils/supabase/admin';
 import { getPlanConfig } from '@/config/plans';
+import { getActiveMemberships } from '@/utils/access';
 
 export const dynamic = 'force-dynamic';
 
@@ -27,7 +29,7 @@ async function getUserPlanTier(supabase: any, userId: string): Promise<string> {
   return userData?.plan || 'try_it';
 }
 
-// GET /api/bots - Get all bots owned by logged-in user + user plan info
+// GET /api/bots - Get all bots the logged-in user may access (own + team workspaces)
 export async function GET() {
   try {
     const supabase = await createClient();
@@ -39,7 +41,7 @@ export async function GET() {
 
     const planTier = await getUserPlanTier(supabase, user.id);
 
-    const { data: bots, error: botsError } = await supabase
+    const { data: ownBots, error: botsError } = await supabase
       .from('bots')
       .select('*')
       .eq('user_id', user.id)
@@ -49,7 +51,38 @@ export async function GET() {
       return NextResponse.json({ error: botsError.message }, { status: 500 });
     }
 
-    return NextResponse.json({ bots: bots || [], userPlan: planTier });
+    const bots = (ownBots ?? []).map((b: Record<string, unknown>) => ({ ...b, access_role: 'owner' }));
+
+    // Team workspaces this user was invited to (Agent role).
+    const memberships = await getActiveMemberships(user.id);
+    if (memberships.length > 0) {
+      const ownerIds = [...new Set(memberships.map((m) => m.owner_id))].filter((id) => id !== user.id);
+      if (ownerIds.length > 0) {
+        const { data: teamBots, error: teamErr } = await supabaseAdmin
+          .from('bots')
+          .select('*')
+          .in('user_id', ownerIds)
+          .order('created_at', { ascending: false });
+
+        if (teamErr) {
+          return NextResponse.json({ error: teamErr.message }, { status: 500 });
+        }
+        for (const b of teamBots ?? []) {
+          bots.push({ ...b, access_role: 'agent' });
+        }
+      }
+    }
+
+    return NextResponse.json({
+      bots,
+      userPlan: planTier,
+      memberships: memberships.map((m) => ({
+        id: m.id,
+        owner_id: m.owner_id,
+        role: m.role,
+        status: m.status,
+      })),
+    });
   } catch (err: unknown) {
     const msg = err instanceof Error ? err.message : 'Failed to fetch bots';
     return NextResponse.json({ error: msg }, { status: 500 });

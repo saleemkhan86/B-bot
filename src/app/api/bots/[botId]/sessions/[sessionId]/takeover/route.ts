@@ -1,6 +1,7 @@
 import { NextRequest, NextResponse } from 'next/server';
 import { createClient } from '@/utils/supabase/server';
 import { supabaseAdmin } from '@/utils/supabase/admin';
+import { resolveBotAccess } from '@/utils/access';
 
 export const dynamic = 'force-dynamic';
 
@@ -29,15 +30,9 @@ export async function PATCH(req: NextRequest, { params }: RouteParams) {
       return NextResponse.json({ error: 'Unauthorized' }, { status: 401 });
     }
 
-    // Verify the bot belongs to this user
-    const { data: bot, error: botErr } = await supabase
-      .from('bots')
-      .select('id')
-      .eq('id', botId)
-      .eq('user_id', user.id)
-      .single();
-
-    if (botErr || !bot) {
+    // Verify bot access — owners and invited team members may manage handoffs
+    const access = await resolveBotAccess(botId, user.id);
+    if (!access) {
       return NextResponse.json({ error: 'Bot not found or unauthorized' }, { status: 403 });
     }
 

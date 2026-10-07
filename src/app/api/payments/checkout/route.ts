@@ -1,11 +1,21 @@
 import { NextResponse } from 'next/server';
 import DodoPayments from 'dodopayments';
+import { createClient } from '@/utils/supabase/server';
 
 export const dynamic = 'force-dynamic';
 
 export async function POST(req: Request) {
   try {
-    const { planId, billingCycle, userEmail, userId } = await req.json();
+    // Billing is owner-self-service: require auth and never trust a
+    // client-supplied userId — the subscription is always for the caller.
+    const supabase = await createClient();
+    const { data: { user } } = await supabase.auth.getUser();
+    if (!user) {
+      return NextResponse.json({ error: 'Unauthorized' }, { status: 401 });
+    }
+
+    const { planId, billingCycle, userEmail } = await req.json();
+    const userId = user.id;
 
     if (!planId) {
       return NextResponse.json({ error: 'Missing planId' }, { status: 400 });

@@ -1,6 +1,7 @@
 import { NextRequest, NextResponse } from 'next/server';
 import { createClient } from '@/utils/supabase/server';
 import { supabaseAdmin } from '@/utils/supabase/admin';
+import { resolveBotAccess } from '@/utils/access';
 
 export const dynamic = 'force-dynamic';
 
@@ -8,7 +9,7 @@ interface RouteParams {
   params: Promise<{ botId: string }>;
 }
 
-// GET /api/bots/[botId] - Get single bot details
+// GET /api/bots/[botId] - Get single bot details (owner or invited team member)
 export async function GET(req: NextRequest, { params }: RouteParams) {
   try {
     const { botId } = await params;
@@ -19,25 +20,19 @@ export async function GET(req: NextRequest, { params }: RouteParams) {
       return NextResponse.json({ error: 'Unauthorized' }, { status: 401 });
     }
 
-    const { data: bot, error } = await supabase
-      .from('bots')
-      .select('*')
-      .eq('id', botId)
-      .eq('user_id', user.id)
-      .single();
-
-    if (error || !bot) {
+    const access = await resolveBotAccess(botId, user.id);
+    if (!access) {
       return NextResponse.json({ error: 'Bot not found' }, { status: 404 });
     }
 
-    return NextResponse.json({ bot });
+    return NextResponse.json({ bot: access.bot, access_role: access.role });
   } catch (err: unknown) {
     const msg = err instanceof Error ? err.message : 'Error fetching bot';
     return NextResponse.json({ error: msg }, { status: 500 });
   }
 }
 
-// PATCH /api/bots/[botId] - Save Factory & Design Configuration
+// PATCH /api/bots/[botId] - Save Factory & Design Configuration (owner only)
 export async function PATCH(req: NextRequest, { params }: RouteParams) {
   try {
     const { botId } = await params;
@@ -46,6 +41,14 @@ export async function PATCH(req: NextRequest, { params }: RouteParams) {
 
     if (!user) {
       return NextResponse.json({ error: 'Unauthorized' }, { status: 401 });
+    }
+
+    const access = await resolveBotAccess(botId, user.id);
+    if (!access) {
+      return NextResponse.json({ error: 'Bot not found' }, { status: 404 });
+    }
+    if (access.role !== 'owner') {
+      return NextResponse.json({ error: 'Only the workspace owner can change bot configuration.' }, { status: 403 });
     }
 
     const body = await req.json();
@@ -106,16 +109,13 @@ export async function DELETE(req: NextRequest, { params }: RouteParams) {
       return NextResponse.json({ error: 'Unauthorized' }, { status: 401 });
     }
 
-    // Verify ownership
-    const { data: bot, error: botErr } = await supabase
-      .from('bots')
-      .select('id')
-      .eq('id', botId)
-      .eq('user_id', user.id)
-      .single();
-
-    if (botErr || !bot) {
+    // Verify ownership — deleting a bot is owner-only
+    const access = await resolveBotAccess(botId, user.id);
+    if (!access) {
       return NextResponse.json({ error: 'Bot not found or unauthorized' }, { status: 404 });
+    }
+    if (access.role !== 'owner') {
+      return NextResponse.json({ error: 'Only the workspace owner can delete a bot.' }, { status: 403 });
     }
 
     // 1. Clean up website_data (vector embeddings)
