@@ -143,10 +143,11 @@ export async function POST(req: NextRequest) {
 
       if (invited?.user) {
         authUserId = invited.user.id;
-      } else if (inviteErr && /already registered/i.test(inviteErr.message)) {
+      } else if (inviteErr && (inviteErr.code === 'email_exists' || /already registered|already been registered/i.test(inviteErr.message))) {
         // Email already has an account (e.g. an existing Google owner login).
         // generateLink returns the existing user without sending an email;
         // we then send them a magic-link sign-in email instead of an invite.
+        console.log('[team] email already exists, using magic-link fallback for:', email);
         const { data: linked, error: linkErr } = await supabaseAdmin.auth.admin.generateLink({
           type: 'magiclink',
           email,
@@ -157,6 +158,21 @@ export async function POST(req: NextRequest) {
           return NextResponse.json({ error: 'Failed to invite that email address.' }, { status: 502 });
         }
         authUserId = linked.user.id;
+        // A previous revocation may have banned a dedicated agent account whose
+        // membership row was since removed. Clear that ban so re-inviting works,
+        // but never unban an account that owns its own workspace.
+        const { count: existingOwnsBots } = await supabaseAdmin
+          .from('bots')
+          .select('id', { count: 'exact', head: true })
+          .eq('user_id', authUserId);
+        if (!existingOwnsBots) {
+          const { error: unbanErr } = await supabaseAdmin.auth.admin.updateUserById(authUserId, {
+            ban_duration: 'none',
+          });
+          if (unbanErr) {
+            console.error('[team] failed to clear ban on re-invited account:', unbanErr.message);
+          }
+        }
         const { error: otpErr } = await supabaseAdmin.auth.signInWithOtp({
           email,
           options: { shouldCreateUser: false, emailRedirectTo: redirectUrl },
@@ -166,9 +182,21 @@ export async function POST(req: NextRequest) {
           return NextResponse.json({ error: 'Failed to send the sign-in email.' }, { status: 502 });
         }
       } else if (inviteErr) {
-        console.error('[team] inviteUserByEmail failed:', inviteErr.message);
-        const status = /rate limit/i.test(inviteErr.message) ? 429 : 502;
-        return NextResponse.json({ error: 'Failed to send the invitation. Please try again later.' }, { status });
+        const rateLimited =
+          inviteErr.code === 'over_email_send_rate_limit' || /rate limit/i.test(inviteErr.message ?? '');
+        // Log the Supabase error code/status only — never tokens or magic links.
+        console.error(
+          `[team] inviteUserByEmail failed (code=${inviteErr.code ?? 'unknown'} status=${inviteErr.status ?? 'unknown'} rateLimited=${rateLimited})`
+        );
+        return NextResponse.json(
+          {
+            error: rateLimited
+              ? 'The email provider is rate limited right now. Please try again in an hour.'
+              : 'Failed to send the invitation. Please try again later.',
+            code: inviteErr.code ?? 'invite_failed',
+          },
+          { status: rateLimited ? 429 : 502 }
+        );
       }
     }
 
