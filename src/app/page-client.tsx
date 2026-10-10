@@ -1,6 +1,6 @@
 "use client";
 
-import { useState, useEffect, useCallback } from "react";
+import { useState, useEffect, useCallback, useRef, Fragment } from "react";
 import { useRouter } from "next/navigation";
 import { createClient } from "@/utils/supabase/client";
 import type { User as SupabaseUser } from "@supabase/supabase-js";
@@ -125,7 +125,7 @@ interface AnalyticsData {
 
 interface LogMessage {
   id: string;
-  sender: "user" | "bot";
+  sender: "user" | "bot" | "agent";
   message_text: string;
   created_at: string;
 }
@@ -213,6 +213,10 @@ export default function Dashboard() {
   const [inviteEmail, setInviteEmail] = useState("");
   const [inviting, setInviting] = useState(false);
   const [teamMessage, setTeamMessage] = useState<{ type: "success" | "error"; text: string } | null>(null);
+  // Shown once after provisioning; never persisted, so a reload loses it by design.
+  const [credential, setCredential] = useState<{ email: string; password: string } | null>(null);
+  const [credentialCopied, setCredentialCopied] = useState(false);
+  const [resettingMemberId, setResettingMemberId] = useState<string | null>(null);
 
   // New Bot Modal State
   const [showCreateModal, setShowCreateModal] = useState(false);
@@ -323,6 +327,17 @@ export default function Dashboard() {
   }
   const [leads, setLeads] = useState<LeadRecord[]>([]);
   const [loadingLeads, setLoadingLeads] = useState(false);
+  // Handoff whose full issue text is expanded in the leads table
+  const [expandedLeadId, setExpandedLeadId] = useState<string>("");
+  // Agent reply composer (Interaction Logs)
+  const [agentReply, setAgentReply] = useState("");
+  const [agentReplySending, setAgentReplySending] = useState(false);
+  const [agentReplyError, setAgentReplyError] = useState<string | null>(null);
+  const [sessionStatusSaving, setSessionStatusSaving] = useState(false);
+  // Session id requested by a handoff deep link (?tab=logs&session=…), consumed
+  // by loadLogs so a refresh lands on the same conversation.
+  const deepLinkSessionRef = useRef<string>("");
+  const [missingDeepLink, setMissingDeepLink] = useState<string>("");
 
   // 1. Initial Load & Auth Check
   useEffect(() => {
@@ -474,7 +489,18 @@ export default function Dashboard() {
       // Use Array.isArray so an empty array [] still passes — don't rely on truthiness
       const sessions: LogSession[] = Array.isArray(data.sessions) ? data.sessions : [];
       setChatSessions(sessions);
-      if (sessions.length > 0) {
+
+      const wanted = deepLinkSessionRef.current;
+      if (wanted) {
+        deepLinkSessionRef.current = "";
+        if (sessions.some((s) => s.id === wanted)) {
+          setSelectedSessionId(wanted);
+        } else {
+          // Deleted or other-workspace session — fall back, but say which id is gone
+          setMissingDeepLink(wanted);
+          setSelectedSessionId(sessions[0]?.id ?? "");
+        }
+      } else if (sessions.length > 0) {
         setSelectedSessionId(sessions[0].id);
       } else {
         setSelectedSessionId("");
@@ -582,38 +608,98 @@ export default function Dashboard() {
     }
   }, [user, agentOnly, activeTab, teamMembers, teamLoading, loadTeamMembers]);
 
+  const showCredential = (email: string, password: string) => {
+    setCredential({ email, password });
+    setCredentialCopied(false);
+  };
+
   const handleInviteMember = async (e: React.FormEvent) => {
     e.preventDefault();
     setInviting(true);
     setTeamMessage(null);
+    const email = inviteEmail.trim();
     try {
       const res = await fetch("/api/team", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ email: inviteEmail.trim() }),
+        body: JSON.stringify({ email }),
       });
       const data = await res.json();
       if (!res.ok || data.error) {
-        setTeamMessage({ type: "error", text: data.error || "Failed to send invitation." });
+        setTeamMessage({ type: "error", text: data.error || "Failed to create the team member." });
         return;
       }
+      if (data.password) showCredential(email, data.password);
       setTeamMessage({
         type: "success",
-        text: data.resent
-          ? `Invitation re-sent to ${inviteEmail.trim()}.`
-          : `Invitation sent to ${inviteEmail.trim()} with the Agent role.`,
+        text: `${email} now has Agent access. Pass the password to them yourself — it is shown only once.`,
       });
       setInviteEmail("");
       await loadTeamMembers();
     } catch {
-      setTeamMessage({ type: "error", text: "Failed to send invitation." });
+      setTeamMessage({ type: "error", text: "Failed to create the team member." });
     } finally {
       setInviting(false);
     }
   };
 
+  const handleResetMemberPassword = async (member: TeamMember) => {
+    if (!window.confirm(`Reset ${member.email}'s password? Their current password stops working immediately.`)) return;
+    setResettingMemberId(member.id);
+    setTeamMessage(null);
+    try {
+      const res = await fetch(`/api/team/${member.id}/reset-password`, { method: "POST" });
+      const data = await res.json();
+      if (!res.ok || data.error) {
+        setTeamMessage({ type: "error", text: data.error || "Failed to reset the password." });
+        return;
+      }
+      showCredential(member.email, data.password);
+      setTeamMessage({ type: "success", text: `New password created for ${member.email}. Send it to them — it is shown only once.` });
+    } catch {
+      setTeamMessage({ type: "error", text: "Failed to reset the password." });
+    } finally {
+      setResettingMemberId(null);
+    }
+  };
+
+  // A revoked row keeps its email; re-adding mints a fresh credential.
+  const handleReaddMember = async (member: TeamMember) => {
+    setResettingMemberId(member.id);
+    setTeamMessage(null);
+    try {
+      const res = await fetch("/api/team", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ email: member.email }),
+      });
+      const data = await res.json();
+      if (!res.ok || data.error) {
+        setTeamMessage({ type: "error", text: data.error || "Failed to re-add this team member." });
+        return;
+      }
+      if (data.password) showCredential(member.email, data.password);
+      setTeamMessage({ type: "success", text: `${member.email} was re-added with a new password.` });
+      await loadTeamMembers();
+    } catch {
+      setTeamMessage({ type: "error", text: "Failed to re-add this team member." });
+    } finally {
+      setResettingMemberId(null);
+    }
+  };
+
+  const handleCopyCredential = async () => {
+    if (!credential) return;
+    try {
+      await navigator.clipboard.writeText(`${credential.email}\n${credential.password}`);
+      setCredentialCopied(true);
+    } catch {
+      setTeamMessage({ type: "error", text: "Copy failed. Select the text and copy it manually." });
+    }
+  };
+
   const handleRemoveMember = async (member: TeamMember) => {
-    if (!window.confirm(`Revoke ${member.email}'s access? They will immediately lose access to this workspace.`)) return;
+    if (!window.confirm(`Revoke ${member.email}'s access? Their password stops working and they immediately lose access to this workspace.`)) return;
     setTeamMessage(null);
     try {
       const res = await fetch(`/api/team/${member.id}`, { method: "DELETE" });
@@ -622,7 +708,8 @@ export default function Dashboard() {
         setTeamMessage({ type: "error", text: data.error || "Failed to revoke access." });
         return;
       }
-      setTeamMessage({ type: "success", text: `${member.email}'s access has been revoked.` });
+      setCredential(null);
+      setTeamMessage({ type: "success", text: `${member.email}'s access and password have been revoked.` });
       await loadTeamMembers();
     } catch {
       setTeamMessage({ type: "error", text: "Failed to revoke access." });
@@ -928,6 +1015,31 @@ export default function Dashboard() {
     }
   };
 
+  const setSessionStatus = async (status: 'active' | 'human_takeover' | 'needs_human' | 'resolved') => {
+    const sessionId = selectedLogSession?.id;
+    if (!sessionId || !currentBotId || sessionStatusSaving) return;
+    setSessionStatusSaving(true);
+    try {
+      const res = await fetch(`/api/bots/${currentBotId}/sessions/${sessionId}/takeover`, {
+        method: "PATCH",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ status }),
+      });
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok || !data.session) {
+        setAgentReplyError(data.error || "Failed to change the conversation status.");
+        return;
+      }
+      setChatSessions((prev) =>
+        prev.map((s) => (s.id === sessionId ? { ...s, status: data.session.status } : s))
+      );
+    } catch {
+      setAgentReplyError("Network error — the status was not changed.");
+    } finally {
+      setSessionStatusSaving(false);
+    }
+  };
+
   // Filter sessions in Interaction Logs
   const filteredSessions = chatSessions.filter((s) => {
     if (!logSearchQuery.trim()) return true;
@@ -940,6 +1052,90 @@ export default function Dashboard() {
   });
 
   const selectedLogSession = chatSessions.find((s) => s.id === selectedSessionId) || chatSessions[0];
+
+  // ── Handoff deep links ───────────────────────────────────────────────────
+  // A handoff opens its exact conversation at ?tab=logs&session=<uuid>, so the
+  // link survives a refresh and never depends on list position.
+  const VALID_TABS: Tab[] = ["overview", "factory", "design", "logs", "leads", "settings", "account"];
+
+  useEffect(() => {
+    const params = new URLSearchParams(window.location.search);
+    const tab = params.get("tab") as Tab | null;
+    const session = params.get("session") ?? "";
+    if (tab && VALID_TABS.includes(tab)) setActiveTab(tab);
+    if (/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(session)) {
+      deepLinkSessionRef.current = session;
+      setMissingDeepLink("");
+    }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, []);
+
+  useEffect(() => {
+    const params = new URLSearchParams(window.location.search);
+    params.set("tab", activeTab);
+    const session = activeTab === "logs" ? (selectedSessionId || deepLinkSessionRef.current) : "";
+    if (session) params.set("session", session);
+    else params.delete("session");
+    const query = params.toString();
+    window.history.replaceState(null, "", query ? `${window.location.pathname}?${query}` : window.location.pathname);
+  }, [activeTab, selectedSessionId]);
+
+  const openHandoffConversation = (lead: LeadRecord) => {
+    const sessionId = lead.session_id ?? "";
+    if (!sessionId) {
+      alert("This handoff has no linked conversation — it was captured before requests were tied to chat sessions.");
+      return;
+    }
+    setMissingDeepLink("");
+    setActiveTab("logs");
+    if (chatSessions.some((s) => s.id === sessionId)) {
+      deepLinkSessionRef.current = "";
+      setSelectedSessionId(sessionId);
+      return;
+    }
+    // Not in the loaded list yet — let loadLogs select it once the sessions arrive.
+    deepLinkSessionRef.current = sessionId;
+    if (currentBotId) loadLogs(currentBotId);
+  };
+
+  const submitAgentReply = async () => {
+    const text = agentReply.trim();
+    const sessionId = selectedLogSession?.id;
+    if (!text || !sessionId || !currentBotId || agentReplySending) return;
+
+    setAgentReplySending(true);
+    setAgentReplyError(null);
+    try {
+      const res = await fetch(`/api/bots/${currentBotId}/sessions/${sessionId}/agent-reply`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ message: text }),
+      });
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok || !data.message) {
+        setAgentReplyError(data.error || "Failed to send the reply.");
+        return;
+      }
+      const sent: LogMessage = data.message;
+      setChatSessions((prev) =>
+        prev.map((s) =>
+          s.id === sessionId
+            ? {
+                ...s,
+                messages: [...s.messages, sent],
+                status: data.session_status ?? s.status,
+                last_message_at: sent.created_at,
+              }
+            : s
+        )
+      );
+      setAgentReply("");
+    } catch {
+      setAgentReplyError("Network error — the reply was not sent. Please try again.");
+    } finally {
+      setAgentReplySending(false);
+    }
+  };
 
   const navigation = [
     { id: "overview" as Tab, name: "Overview", icon: LayoutDashboard },
@@ -968,6 +1164,8 @@ export default function Dashboard() {
   }
 
   const activePlanConfig = getPlanConfig(userPlan);
+  const activeSessionId = selectedLogSession?.id ?? "";
+  const activeSessionHandoff = leads.find((l) => l.session_id && l.session_id === activeSessionId) ?? null;
   const isApexPlan = userPlan?.toLowerCase() === "apex";
   const isStarterPlan = userPlan?.toLowerCase() === "starter" || userPlan?.toLowerCase() === "pro";
   const isMaxBotsReached = ownedBots.length >= activePlanConfig.maxBots;
@@ -1903,6 +2101,17 @@ export default function Dashboard() {
                   <p className="text-xs text-gray-500 dark:text-gray-400">
                     Live chat sessions with priority human handoff tagging.
                   </p>
+                  {missingDeepLink && !chatSessions.some((s) => s.id === missingDeepLink) && (
+                    <div className="mt-2 inline-flex items-center gap-2 rounded-lg bg-amber-500/10 border border-amber-500/20 text-amber-600 dark:text-amber-400 text-[11px] px-2.5 py-1">
+                      That conversation is no longer available — showing the most recent one instead.
+                      <button
+                        onClick={() => setMissingDeepLink("")}
+                        className="font-semibold underline cursor-pointer"
+                      >
+                        Dismiss
+                      </button>
+                    </div>
+                  )}
                 </div>
                 <button
                   onClick={() => currentBotId && loadLogs(currentBotId)}
@@ -2020,7 +2229,62 @@ export default function Dashboard() {
                         <span className="text-[10px] text-gray-400 flex-shrink-0">
                           {selectedLogSession.messages.length} message{selectedLogSession.messages.length !== 1 ? "s" : ""}
                         </span>
+                        <button
+                          onClick={() => setSessionStatus(
+                            selectedLogSession.status === "human_takeover" ? "active" : "human_takeover"
+                          )}
+                          disabled={sessionStatusSaving}
+                          title={selectedLogSession.status === "human_takeover"
+                            ? "Let the AI assistant answer again"
+                            : "Pause the AI assistant for this conversation"}
+                          className={`flex-shrink-0 px-3 py-1.5 rounded-lg text-[11px] font-semibold border transition-colors cursor-pointer disabled:opacity-50 ${
+                            selectedLogSession.status === "human_takeover"
+                              ? "border-emerald-500/25 bg-emerald-500/10 text-emerald-600 dark:text-emerald-400 hover:bg-emerald-500/20"
+                              : "border-gray-200 dark:border-gray-700 bg-white dark:bg-[#111] text-gray-700 dark:text-gray-300 hover:bg-gray-50 dark:hover:bg-gray-800"
+                          }`}
+                        >
+                          {sessionStatusSaving
+                            ? "Working…"
+                            : selectedLogSession.status === "human_takeover"
+                              ? "Resume AI assistant"
+                              : "Pause AI, take over"}
+                        </button>
                       </div>
+
+                      {/* Linked handoff request — full issue text, never truncated */}
+                      {activeSessionHandoff && (
+                        <div className="p-4 bg-white dark:bg-[#0a0a0a] border-b border-gray-200 dark:border-gray-800 flex-shrink-0 space-y-2">
+                          <div className="flex items-center gap-2 flex-wrap">
+                            <span className="inline-flex items-center gap-1.5 text-[10px] font-bold uppercase tracking-wider text-rose-500">
+                              <ShieldAlert className="w-3.5 h-3.5" />
+                              Human handoff request
+                            </span>
+                            <span className={`text-[10px] font-bold px-2 py-0.5 rounded-full border ${
+                              activeSessionHandoff.status === "resolved"
+                                ? "bg-emerald-500/10 text-emerald-500 border-emerald-500/20"
+                                : "bg-amber-500/10 text-amber-500 border-amber-500/20"
+                            }`}>
+                              {activeSessionHandoff.status === "resolved" ? "Resolved" : "Pending"}
+                            </span>
+                            <span className="text-[10px] text-gray-400 ml-auto font-mono">
+                              {new Date(activeSessionHandoff.created_at).toLocaleString()}
+                            </span>
+                          </div>
+                          <div className="text-xs text-gray-700 dark:text-gray-300 flex flex-wrap gap-x-4 gap-y-1">
+                            <span>
+                              <span className="text-gray-400">Name: </span>
+                              {activeSessionHandoff.name || "—"}
+                            </span>
+                            <span>
+                              <span className="text-gray-400">Email: </span>
+                              {activeSessionHandoff.email || "—"}
+                            </span>
+                          </div>
+                          <div className="text-xs text-gray-900 dark:text-gray-100 bg-gray-50 dark:bg-gray-900/60 border border-gray-100 dark:border-gray-800 rounded-lg p-3 whitespace-pre-wrap break-words max-h-48 overflow-y-auto">
+                            {activeSessionHandoff.user_query || "No issue description was provided."}
+                          </div>
+                        </div>
+                      )}
 
                       {/* Message transcript */}
                       <div className="flex-1 overflow-y-auto p-6 space-y-4">
@@ -2033,18 +2297,23 @@ export default function Dashboard() {
                         ) : (
                           selectedLogSession.messages.map((m) => {
                             const isUser = m.sender === "user";
+                            const isAgent = m.sender === "agent";
                             const displayText = m.message_text || "";
                             return (
                               <div key={m.id} className={`flex ${isUser ? "justify-end" : "justify-start"}`}>
                                 <div className={`max-w-[75%] p-3.5 rounded-2xl text-xs leading-relaxed shadow-sm ${
                                   isUser
                                     ? "bg-indigo-600 text-white rounded-br-xs"
+                                    : isAgent
+                                    ? "bg-emerald-500/10 text-gray-900 dark:text-gray-100 rounded-bl-xs border border-emerald-500/20"
                                     : "bg-white dark:bg-gray-800 text-gray-900 dark:text-gray-100 rounded-bl-xs border border-gray-100 dark:border-gray-700"
                                 }`}>
                                   {!isUser && (
-                                    <span className="block text-[9px] font-semibold text-indigo-400 mb-1">Bot</span>
+                                    <span className={`block text-[9px] font-semibold mb-1 ${isAgent ? "text-emerald-500" : "text-indigo-400"}`}>
+                                      {isAgent ? "Agent" : "Bot"}
+                                    </span>
                                   )}
-                                  {isUser ? (
+                                  {isUser || isAgent ? (
                                     <p className="whitespace-pre-wrap break-words">{displayText}</p>
                                   ) : (
                                     <div className="prose prose-xs dark:prose-invert max-w-none break-words [&_p]:my-1 [&_p:last-child]:mb-0 [&_ul]:my-1 [&_ol]:my-1 [&_li]:my-0 [&_h1]:text-sm [&_h2]:text-sm [&_h3]:text-xs [&_code]:bg-black/10 [&_code]:px-1 [&_code]:rounded [&_pre]:bg-black/10 [&_pre]:rounded [&_pre]:p-2 [&_pre]:text-xs [&_table]:text-xs [&_th]:border [&_th]:border-gray-300 [&_th]:dark:border-gray-600 [&_td]:border [&_td]:border-gray-300 [&_td]:dark:border-gray-600 [&_th]:px-2 [&_td]:px-2">
@@ -2059,6 +2328,41 @@ export default function Dashboard() {
                             );
                           })
                         )}
+                      </div>
+
+                      {/* Agent reply — stores to this session and pauses the AI */}
+                      <div className="p-4 bg-white dark:bg-[#0a0a0a] border-t border-gray-200 dark:border-gray-800 flex-shrink-0">
+                        {agentReplyError && (
+                          <div className="mb-2 text-xs text-rose-500" role="alert">{agentReplyError}</div>
+                        )}
+                        <div className="flex items-end gap-2">
+                          <textarea
+                            value={agentReply}
+                            onChange={(e) => setAgentReply(e.target.value)}
+                            onKeyDown={(e) => {
+                              if (e.key === "Enter" && !e.shiftKey) {
+                                e.preventDefault();
+                                submitAgentReply();
+                              }
+                            }}
+                            rows={2}
+                            maxLength={4000}
+                            placeholder="Reply as an agent — the visitor sees this in their chat…"
+                            className="flex-1 resize-none rounded-xl border border-gray-200 dark:border-gray-700 bg-gray-50 dark:bg-gray-900 px-3 py-2 text-xs focus:outline-none"
+                          />
+                          <button
+                            onClick={submitAgentReply}
+                            disabled={agentReplySending || !agentReply.trim()}
+                            className="px-4 py-2 rounded-xl text-xs font-semibold bg-indigo-600 text-white hover:bg-indigo-700 disabled:opacity-50 disabled:cursor-not-allowed cursor-pointer"
+                          >
+                            {agentReplySending ? "Sending…" : "Send reply"}
+                          </button>
+                        </div>
+                        <p className="text-[10px] text-gray-400 mt-1.5">
+                          {selectedLogSession.status === "human_takeover"
+                            ? "The AI assistant is paused for this conversation. Replies reach the visitor's open chat within a few seconds."
+                            : "Sending a reply pauses the AI assistant for this conversation. Replies reach the visitor's open chat within a few seconds."}
+                        </p>
                       </div>
                     </>
                   ) : (
@@ -2082,7 +2386,8 @@ export default function Dashboard() {
                     Human Handoffs / Leads
                   </h1>
                   <p className="text-gray-500 dark:text-gray-400 mt-1 text-sm">
-                    Review and manage contact leads and priority human handoff requests.
+                    Review and manage contact leads and priority human handoff requests. Click a row to read the full
+                    issue, or open its conversation.
                   </p>
                 </div>
                 <button
@@ -2128,9 +2433,16 @@ export default function Dashboard() {
                         {leads.map((lead) => {
                           const formattedDate = new Date(lead.created_at).toLocaleString();
                           const isResolved = lead.status === 'resolved';
+                          const isExpanded = expandedLeadId === lead.id;
 
                           return (
-                            <tr key={lead.id} className="hover:bg-gray-50/50 dark:hover:bg-gray-900/30 transition-colors">
+                            <Fragment key={lead.id}>
+                            <tr
+                              onClick={() => setExpandedLeadId(isExpanded ? "" : lead.id)}
+                              className={`cursor-pointer transition-colors hover:bg-gray-50/50 dark:hover:bg-gray-900/30 ${
+                                isExpanded ? "bg-gray-50/60 dark:bg-gray-900/40" : ""
+                              }`}
+                            >
                               <td className="py-4 px-6 text-gray-500 dark:text-gray-400 font-mono text-xs whitespace-nowrap">
                                 {formattedDate}
                               </td>
@@ -2160,9 +2472,20 @@ export default function Dashboard() {
                                   </span>
                                 )}
                               </td>
-                              <td className="py-4 px-6 text-right">
+                              <td className="py-4 px-6 text-right whitespace-nowrap">
                                 <button
-                                  onClick={() => handleToggleLeadStatus(lead.id, lead.status)}
+                                  onClick={(e) => { e.stopPropagation(); openHandoffConversation(lead); }}
+                                  className={`inline-flex items-center px-3.5 py-1.5 mr-2 rounded-xl text-xs font-semibold transition-colors cursor-pointer border ${
+                                    lead.session_id
+                                      ? "border-indigo-500/20 bg-indigo-500/10 text-indigo-600 dark:text-indigo-400 hover:bg-indigo-500/20"
+                                      : "border-gray-200 dark:border-gray-700 text-gray-400"
+                                  }`}
+                                >
+                                  <MessageSquare className="w-3.5 h-3.5 mr-1.5" />
+                                  Open conversation
+                                </button>
+                                <button
+                                  onClick={(e) => { e.stopPropagation(); handleToggleLeadStatus(lead.id, lead.status); }}
                                   className={`inline-flex items-center px-3.5 py-1.5 rounded-xl text-xs font-semibold transition-colors cursor-pointer border ${
                                     isResolved
                                       ? "border-gray-200 dark:border-gray-700 bg-white dark:bg-[#111] text-gray-700 dark:text-gray-300 hover:bg-gray-50 dark:hover:bg-gray-800"
@@ -2173,6 +2496,25 @@ export default function Dashboard() {
                                 </button>
                               </td>
                             </tr>
+                            <tr className={isExpanded ? "" : "hidden"}>
+                              <td colSpan={6} className="px-6 pb-5 pt-1 bg-gray-50/60 dark:bg-gray-900/40">
+                                <div className="space-y-2">
+                                  <div className="text-[10px] font-bold uppercase tracking-wider text-gray-400">
+                                    Full issue as submitted
+                                  </div>
+                                  <div className="text-sm text-gray-800 dark:text-gray-200 whitespace-pre-wrap break-words bg-white dark:bg-[#0a0a0a] border border-gray-100 dark:border-gray-800 rounded-xl p-4 max-h-96 overflow-y-auto">
+                                    {lead.user_query || "No issue description was provided."}
+                                  </div>
+                                  <div className="text-[11px] text-gray-400 flex flex-wrap gap-x-4 gap-y-1">
+                                    <span>Submitted: {formattedDate}</span>
+                                    {lead.session_id && (
+                                      <span className="font-mono">Session: {lead.session_id}</span>
+                                    )}
+                                  </div>
+                                </div>
+                              </td>
+                            </tr>
+                            </Fragment>
                           );
                         })}
                       </tbody>
@@ -2680,7 +3022,7 @@ export default function Dashboard() {
                       </div>
                       <div>
                         <h2 className="text-base font-semibold text-gray-900 dark:text-white">Team Members</h2>
-                        <p className="text-xs text-gray-500 dark:text-gray-400">Invite agents to view conversations, reply, and handle leads. Agents cannot change bot settings or manage the team.</p>
+                        <p className="text-xs text-gray-500 dark:text-gray-400">Add agents to view conversations, reply, and handle leads. We email nothing: each agent gets a password you send them yourself. Agents cannot change bot settings or manage the team.</p>
                       </div>
                     </div>
                   </div>
@@ -2693,6 +3035,49 @@ export default function Dashboard() {
                           : "bg-rose-500/10 border border-rose-500/30 text-rose-400"
                       }`}>
                         {teamMessage.text}
+                      </div>
+                    )}
+
+                    {credential && (
+                      <div className="rounded-xl border border-indigo-500/40 bg-indigo-50 dark:bg-indigo-500/10 p-4 space-y-3">
+                        <div className="flex items-center justify-between gap-3">
+                          <p className="text-sm font-semibold text-gray-900 dark:text-white">
+                            Sign-in details for {credential.email}
+                          </p>
+                          <button
+                            type="button"
+                            onClick={handleCopyCredential}
+                            className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-xs font-bold text-indigo-600 dark:text-indigo-400 bg-white dark:bg-gray-900/60 border border-indigo-500/30 hover:bg-indigo-100 dark:hover:bg-indigo-500/20 transition-colors cursor-pointer"
+                          >
+                            {credentialCopied ? <Check className="w-3.5 h-3.5" /> : <Copy className="w-3.5 h-3.5" />}
+                            {credentialCopied ? "Copied" : "Copy"}
+                          </button>
+                        </div>
+                        <div className="flex flex-col sm:flex-row gap-2">
+                          <input
+                            readOnly
+                            value={credential.email}
+                            onFocus={(e) => e.target.select()}
+                            className="flex-1 px-3 py-2 rounded-lg border border-gray-200 dark:border-gray-700 bg-white dark:bg-gray-900 text-gray-900 dark:text-white text-sm font-mono focus:outline-none"
+                          />
+                          <input
+                            readOnly
+                            value={credential.password}
+                            onFocus={(e) => e.target.select()}
+                            className="flex-1 px-3 py-2 rounded-lg border border-gray-200 dark:border-gray-700 bg-white dark:bg-gray-900 text-gray-900 dark:text-white text-sm font-mono tracking-wide focus:outline-none"
+                          />
+                        </div>
+                        <p className="text-xs text-gray-600 dark:text-gray-400 leading-relaxed">
+                          Send these to your teammate yourself — nothing is emailed. This password is only shown once and we can&apos;t
+                          retrieve it later, so use Reset password if it gets lost.
+                        </p>
+                        <button
+                          type="button"
+                          onClick={() => { setCredential(null); setCredentialCopied(false); }}
+                          className="text-xs font-semibold text-gray-500 dark:text-gray-400 hover:text-gray-700 dark:hover:text-gray-200 transition-colors cursor-pointer"
+                        >
+                          Done
+                        </button>
                       </div>
                     )}
 
@@ -2714,7 +3099,7 @@ export default function Dashboard() {
                         className="inline-flex items-center justify-center gap-2 px-5 py-2.5 rounded-xl bg-indigo-600 hover:bg-indigo-700 text-white text-sm font-semibold transition-colors disabled:opacity-50 cursor-pointer"
                       >
                         {inviting ? <Loader2 className="w-4 h-4 animate-spin" /> : <UserPlus className="w-4 h-4" />}
-                        {inviting ? "Inviting…" : "Invite as Agent"}
+                        {inviting ? "Creating…" : "Add as Agent"}
                       </button>
                     </form>
 
@@ -2760,38 +3145,31 @@ export default function Dashboard() {
                                 </td>
                                 <td className="py-3.5 px-4 text-right">
                                   {m.status !== "revoked" ? (
-                                    <button
-                                      onClick={() => handleRemoveMember(m)}
-                                      className="inline-flex items-center px-3 py-1.5 rounded-lg text-xs font-bold text-rose-500 bg-rose-500/10 border border-rose-500/20 hover:bg-rose-500/20 transition-colors cursor-pointer"
-                                    >
-                                      <Trash2 className="w-3.5 h-3.5 mr-1" />
-                                      Remove
-                                    </button>
+                                    <div className="inline-flex items-center gap-2">
+                                      <button
+                                        onClick={() => handleResetMemberPassword(m)}
+                                        disabled={resettingMemberId === m.id}
+                                        className="inline-flex items-center px-3 py-1.5 rounded-lg text-xs font-bold text-indigo-500 bg-indigo-500/10 border border-indigo-500/20 hover:bg-indigo-500/20 transition-colors disabled:opacity-50 cursor-pointer"
+                                      >
+                                        {resettingMemberId === m.id ? <Loader2 className="w-3.5 h-3.5 mr-1 animate-spin" /> : <Pen className="w-3.5 h-3.5 mr-1" />}
+                                        Reset password
+                                      </button>
+                                      <button
+                                        onClick={() => handleRemoveMember(m)}
+                                        className="inline-flex items-center px-3 py-1.5 rounded-lg text-xs font-bold text-rose-500 bg-rose-500/10 border border-rose-500/20 hover:bg-rose-500/20 transition-colors cursor-pointer"
+                                      >
+                                        <Trash2 className="w-3.5 h-3.5 mr-1" />
+                                        Remove
+                                      </button>
+                                    </div>
                                   ) : (
                                     <button
-                                      onClick={async () => {
-                                        setTeamMessage(null);
-                                        try {
-                                          const res = await fetch("/api/team", {
-                                            method: "POST",
-                                            headers: { "Content-Type": "application/json" },
-                                            body: JSON.stringify({ email: m.email }),
-                                          });
-                                          const data = await res.json();
-                                          if (!res.ok || data.error) {
-                                            setTeamMessage({ type: "error", text: data.error || "Failed to re-invite." });
-                                            return;
-                                          }
-                                          setTeamMessage({ type: "success", text: `Invitation re-sent to ${m.email}.` });
-                                          await loadTeamMembers();
-                                        } catch {
-                                          setTeamMessage({ type: "error", text: "Failed to re-invite." });
-                                        }
-                                      }}
-                                      className="inline-flex items-center px-3 py-1.5 rounded-lg text-xs font-bold text-indigo-500 bg-indigo-500/10 border border-indigo-500/20 hover:bg-indigo-500/20 transition-colors cursor-pointer"
+                                      onClick={() => handleReaddMember(m)}
+                                      disabled={resettingMemberId === m.id}
+                                      className="inline-flex items-center px-3 py-1.5 rounded-lg text-xs font-bold text-indigo-500 bg-indigo-500/10 border border-indigo-500/20 hover:bg-indigo-500/20 transition-colors disabled:opacity-50 cursor-pointer"
                                     >
-                                      <UserPlus className="w-3.5 h-3.5 mr-1" />
-                                      Re-invite
+                                      {resettingMemberId === m.id ? <Loader2 className="w-3.5 h-3.5 mr-1 animate-spin" /> : <UserPlus className="w-3.5 h-3.5 mr-1" />}
+                                      Re-add with new password
                                     </button>
                                   )}
                                 </td>
@@ -2801,7 +3179,7 @@ export default function Dashboard() {
                         </table>
                       </div>
                     ) : (
-                      <p className="text-sm text-gray-500 dark:text-gray-400 py-2">No team members yet. Invite a teammate above to give them Agent access.</p>
+                      <p className="text-sm text-gray-500 dark:text-gray-400 py-2">No team members yet. Add a teammate above to give them Agent access and a password.</p>
                     )}
                   </div>
                 </div>

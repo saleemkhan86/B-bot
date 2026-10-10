@@ -264,27 +264,12 @@ export async function POST(req: NextRequest) {
       });
       msgErr = r.error;
 
-      // Detect human handoff / contact info requests and record in leads table
-      const emailMatch = trimmed.match(/([a-zA-Z0-9._%+-]+@[a-zA-Z0-9.-]+\.[a-zA-Z]{2,})/i);
-      const isHumanRequest = /human|support|transfer|representative|live\s+agent|agent|person|contact|speak\s+to/i.test(trimmed);
-      if (emailMatch || isHumanRequest) {
-        const capturedEmail = emailMatch ? emailMatch[1] : null;
-        // Try to extract a name from patterns like "My name is X" / "I am X" / "This is X"
-        const nameMatch = trimmed.match(/(?:my name is|i(?:'?m| am)|this is)\s+([A-Z][a-zA-Z]+(\s+[A-Z][a-zA-Z]+)?)/i);
-        const capturedName = nameMatch ? nameMatch[1].trim() : null;
-        try {
-          await db.from('leads').insert({
-            bot_id,
-            name: capturedName,
-            email: capturedEmail,
-            user_query: trimmed,
-            status: 'pending',
-            created_at: now,
-          });
-        } catch (leadErr) {
-          console.warn('[chat/route] lead insert error:', leadErr);
-        }
-      }
+      // Handoffs are NOT created here. Keyword-matching every message used to
+      // insert session-less 'leads' rows ("agent", "contact", "person", …) that
+      // the dashboard could not link to any conversation, and it fired even when
+      // the visitor never asked for a human. The widget collects name, email and
+      // the issue in a form, then POSTs /api/chat/lead, which verifies the
+      // session and writes one linked, deduplicated record.
 
       // Legacy schema fallback is handled inside insertChatMessage.
     } catch (e) {
@@ -294,6 +279,36 @@ export async function POST(req: NextRequest) {
     if (msgErr) {
       console.error('[chat/route] user message insert failed:', msgErr.message);
       return NextResponse.json({ error: `Message write failed: ${msgErr.message}` }, { status: 500, headers: corsHeaders });
+    }
+
+    // ── 7b. Human takeover gate ────────────────────────────────
+    // Once an agent has taken the conversation over (the dashboard composer or
+    // the takeover route sets 'human_takeover'), the AI stops answering so it
+    // can't talk over the human. The visitor's message above is still stored and
+    // the agent sees it in Interaction Logs; agent replies arrive in the widget
+    // through /api/chat/messages polling.
+    try {
+      const { data: takeoverSession } = await db
+        .from('chat_sessions')
+        .select('status')
+        .eq('id', sessionId)
+        .maybeSingle();
+
+      if (takeoverSession?.status === 'human_takeover') {
+        const holdReply = "A member of our team is handling this conversation and will reply to you right here. I'll pause my answers until they're done.";
+        const replyTime = new Date().toISOString();
+        const { id } = await insertChatMessage(db, {
+          session_id: sessionId, bot_id, sender: 'bot', text: holdReply, created_at: replyTime,
+        });
+        console.log(`[chat/route] human_takeover — AI paused for session ${sessionId}`);
+        return NextResponse.json(
+          { response: holdReply, messageId: id ?? crypto.randomUUID(), sources: [], paused_for_human: true },
+          { headers: corsHeaders }
+        );
+      }
+    } catch (statusErr) {
+      // Fail open: an unreadable status must not take the assistant down.
+      console.warn('[chat/route] takeover status check failed (continuing with AI):', statusErr);
     }
 
     // ── 8. Load bot configuration ──────────────────────────────

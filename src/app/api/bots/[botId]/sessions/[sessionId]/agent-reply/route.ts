@@ -49,6 +49,25 @@ export async function POST(req: NextRequest, { params }: RouteParams) {
     if (!messageText) {
       return NextResponse.json({ error: 'Message cannot be empty' }, { status: 400 });
     }
+    if (messageText.length > 4000) {
+      return NextResponse.json({ error: 'Message is too long' }, { status: 400 });
+    }
+
+    // The session id comes from the browser — it must belong to this bot, or an
+    // agent could write messages into another workspace's conversation.
+    const { data: sessionRow, error: sessionErr } = await supabaseAdmin
+      .from('chat_sessions')
+      .select('id')
+      .eq('id', sessionId)
+      .eq('bot_id', botId)
+      .maybeSingle();
+
+    if (sessionErr) {
+      console.error('[Agent Reply API] Session lookup error:', sessionErr.message);
+    }
+    if (!sessionRow) {
+      return NextResponse.json({ error: 'Session not found for this assistant' }, { status: 404 });
+    }
 
     const now = new Date().toISOString();
 

@@ -9,6 +9,8 @@ interface RouteParams {
   params: Promise<{ botId: string }>;
 }
 
+const LEAD_STATUSES = ['pending', 'resolved'] as const;
+
 export async function GET(req: NextRequest, { params }: RouteParams) {
   try {
     const { botId } = await params;
@@ -64,6 +66,9 @@ export async function PATCH(req: NextRequest, { params }: RouteParams) {
 
     if (!leadId || !status) {
       return NextResponse.json({ error: 'Missing leadId or status' }, { status: 400 });
+    }
+    if (!LEAD_STATUSES.includes(status)) {
+      return NextResponse.json({ error: `Invalid status. Must be one of: ${LEAD_STATUSES.join(', ')}` }, { status: 400 });
     }
 
     // Update status in leads table

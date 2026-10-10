@@ -8,7 +8,7 @@ import remarkGfm from 'remark-gfm';
 interface Message {
   id: string;          // local client-side UUID (for React keys)
   dbId?: string;       // server-side DB row id (returned by /api/chat)
-  sender: 'user' | 'bot';
+  sender: 'user' | 'bot' | 'agent';
   text: string;
 }
 
@@ -31,6 +31,40 @@ function generateId(): string {
     const v = c === 'x' ? r : (r & 0x3) | 0x8;
     return v.toString(16);
   });
+}
+
+// ── Handoff form limits (mirrored by POST /api/chat/lead) ─────────────────
+const NAME_MAX = 120;
+const QUERY_MAX = 4000;
+const EMAIL_RE = /^[^\s@]+@[^\s@]+\.[^\s@]{2,}$/;
+const EMAIL_SCAN_RE = /([a-zA-Z0-9._%+-]+@[a-zA-Z0-9.-]+\.[a-zA-Z]{2,})/i;
+const HUMAN_REQUEST_RE = /\b(human|representative|live agent|agent|support|assistance|person|customer service)\b|speak to|talk to|transfer me/i;
+const NAME_SCAN_RE = /(?:my name is|call me|this is)\s+([A-Za-z][A-Za-z'’.\- ]{1,58})/i;
+
+interface HandoffDetails {
+  name: string;
+  email: string;
+  issue: string;
+}
+
+/** Best-effort prefill from what the visitor already typed. Always editable. */
+function prefillFromTranscript(userTurns: string[]): HandoffDetails {
+  const joined = userTurns.join('\n');
+
+  const emails = joined.match(new RegExp(EMAIL_SCAN_RE.source, 'gi'));
+  const email = emails ? emails[emails.length - 1].trim().toLowerCase() : '';
+
+  const nameMatch = joined.match(NAME_SCAN_RE);
+  const name = nameMatch ? nameMatch[1].trim().replace(/[?.!]+$/, '').slice(0, NAME_MAX) : '';
+
+  // Keep the actual problem, drop greetings and the "let me talk to a human" turn.
+  const meaningful = userTurns.filter((t) => t.trim() && !/^(hi|hello|hey|thanks|thank you|ok|okay)\b/i.test(t.trim()));
+  const issueTurns = meaningful.filter((t) => !HUMAN_REQUEST_RE.test(t));
+  // A single turn often mixes the problem with the request ("renewal fails, can I
+  // talk to a human?") — keep it rather than prefiling an empty issue.
+  const issue = (issueTurns.length ? issueTurns : meaningful).map((t) => t.trim()).join('\n\n').slice(0, QUERY_MAX);
+
+  return { name, email, issue };
 }
 
 // ── Tell the parent page to close the iframe ─────────────────────────────
@@ -111,9 +145,22 @@ export default function EmbedPageClient({ botId }: { botId: string }) {
   // Tracks per-message feedback: 'up' | 'down' | 'pending'
   const [messageFeedback, setMessageFeedback] = useState<Record<string, 'up' | 'down' | 'pending'>>({});
 
+  // Human-handoff form. `leadCaptured` means a handoff was already submitted
+  // for this conversation, so the form never reappears or double-posts.
+  const [handoffOpen, setHandoffOpen] = useState(false);
+  const [handoff, setHandoff] = useState<HandoffDetails>({ name: '', email: '', issue: '' });
+  const [handoffErrors, setHandoffErrors] = useState<Partial<Record<keyof HandoffDetails, string>>>({});
+  const [handoffSubmitting, setHandoffSubmitting] = useState(false);
+  const [handoffFailure, setHandoffFailure] = useState<string | null>(null);
+
   const messagesEndRef     = useRef<HTMLDivElement>(null);
   const inputRef           = useRef<HTMLInputElement>(null);
   const abortControllerRef = useRef<AbortController | null>(null);
+
+  // Live delivery of agent replies: poll for messages newer than `cursorRef`.
+  const cursorRef    = useRef<string>(typeof window !== 'undefined' ? new Date().toISOString() : '');
+  const seenIdsRef   = useRef<Set<string>>(new Set());
+  const [agentHandling, setAgentHandling] = useState(false);
 
   // ── Pre-fetch config on mount ─────────────────────────────────────────
   // Runs immediately so config is ready by the time the user types.
@@ -150,6 +197,60 @@ export default function EmbedPageClient({ botId }: { botId: string }) {
     if (configReady) setTimeout(() => inputRef.current?.focus(), 80);
   }, [configReady]);
 
+  // ── Poll for messages the server added (agent replies) ──────────────────
+  // Only conversations a human is actually involved in poll: an idle visitor
+  // left on the page for an hour would otherwise burn the endpoint's rate
+  // limit. The two triggers are local events, so no poll is needed to discover
+  // them — the handoff form was submitted, or the assistant reported that a
+  // person is handling this conversation.
+  useEffect(() => {
+    if (!activeBotId || activeBotId === 'fallback') return;
+    if (!leadCaptured && !agentHandling) return;
+
+    let stopped = false;
+    let timer: ReturnType<typeof setTimeout>;
+
+    const tick = async () => {
+      if (typeof document !== 'undefined' && !document.hidden && navigator.onLine) {
+        try {
+          const url = `/api/chat/messages?botId=${encodeURIComponent(activeBotId)}`
+            + `&sessionId=${encodeURIComponent(sessionId)}&after=${encodeURIComponent(cursorRef.current)}`;
+          const res = await fetch(url);
+          if (res.status === 404 || res.status === 400) {
+            stopped = true;
+          } else if (res.ok) {
+            const data = await res.json().catch(() => null);
+            // The visitor's own turns are already on screen — only incoming
+            // bot/agent messages are applied.
+            const fresh = (data?.messages || [])
+              .filter((m: { id?: string; text?: string; sender?: string }) =>
+                m.id && m.text && m.sender !== 'user' && !seenIdsRef.current.has(m.id));
+            fresh.forEach((m: { id: string }) => seenIdsRef.current.add(m.id));
+            if (fresh.length > 0) {
+              cursorRef.current = fresh[fresh.length - 1].created_at;
+              setMessages((p) => [...p, ...fresh.map((m: { id: string; sender: 'bot' | 'agent'; text: string }) => ({
+                id: m.id, dbId: m.id, sender: m.sender, text: m.text,
+              }))]);
+              setConversationHistory((prev) => [
+                ...prev,
+                ...fresh.map((m: { text: string }) => ({ role: 'assistant' as const, content: m.text })),
+              ]);
+            }
+            if (typeof data?.session_status === 'string') {
+              setAgentHandling(data.session_status === 'human_takeover');
+            }
+          }
+        } catch {
+          // Transient network error — the next tick retries.
+        }
+      }
+      if (!stopped) timer = setTimeout(tick, 8000);
+    };
+
+    timer = setTimeout(tick, 8000);
+    return () => { stopped = true; clearTimeout(timer); };
+  }, [activeBotId, sessionId, leadCaptured, agentHandling]);
+
   // ── Send message ──────────────────────────────────────────────────────
   const sendMessage = useCallback(async () => {
     const text = inputText.trim();
@@ -165,60 +266,10 @@ export default function EmbedPageClient({ botId }: { botId: string }) {
       return;
     }
 
-    // Intercept lead/handoff creation if not captured yet
-    const emailRegex = /([a-zA-Z0-9._%+-]+@[a-zA-Z0-9.-]+\.[a-zA-Z]{2,})/i;
-    const emailMatch = text.match(emailRegex);
-    const hasEmail = !!emailMatch;
-    const requestsHuman = /human|support|transfer|representative|live|agent|person/i.test(text);
-
-    if (!leadCaptured && (hasEmail || requestsHuman)) {
-      const email = emailMatch ? emailMatch[1] : null;
-      let name = null;
-      const nameMatch = text.match(/(?:name is|i am|call me)\s+([a-zA-Z\s]{2,30})/i);
-      if (nameMatch) {
-        name = nameMatch[1].trim();
-      }
-
-      setIsSending(true);
-      setMessages((p) => [...p, { id: generateId(), sender: 'user', text }]);
-      setInputText('');
-      setIsTyping(true);
-
-      try {
-        await fetch('/api/chat/lead', {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({
-            botId: activeBotId,
-            sessionId,
-            email,
-            name,
-            user_query: text,
-          }),
-        });
-
-        setLeadCaptured(true);
-        try {
-          sessionStorage.setItem('bbot_lead_captured', 'true');
-        } catch {}
-
-        setIsTyping(false);
-        setMessages((p) => [
-          ...p,
-          {
-            id: generateId(),
-            sender: 'bot',
-            text: 'Thank you! Our support team has received your query and will reach out shortly.',
-          },
-        ]);
-      } catch (err) {
-        setIsTyping(false);
-        console.error('Failed to save lead:', err);
-      } finally {
-        setIsSending(false);
-      }
-      return;
-    }
+    // A request for a human is answered by the AI normally; the handoff form
+    // opens afterwards so the visitor submits structured details instead of a
+    // bare sentence becoming a lead record.
+    const requestsHuman = !leadCaptured && HUMAN_REQUEST_RE.test(text);
 
     abortControllerRef.current?.abort();
     const controller = new AbortController();
@@ -255,12 +306,20 @@ export default function EmbedPageClient({ botId }: { botId: string }) {
         const botText = data.response || data.message || data.text
           || "I didn't receive a valid response from the server.";
         const botMsgId = generateId();
+        if (data.messageId) seenIdsRef.current.add(String(data.messageId));
+        setAgentHandling(data.paused_for_human === true);
         setMessages((p) => [...p, { id: botMsgId, dbId: data.messageId, sender: 'bot', text: botText }]);
         // Append both turns to conversation history so the next request has full context
         setConversationHistory([
           ...updatedHistory,
           { role: 'assistant', content: botText },
         ]);
+        if (requestsHuman) {
+          setHandoff(prefillFromTranscript(updatedHistory.filter((m) => m.role === 'user').map((m) => m.content)));
+          setHandoffErrors({});
+          setHandoffFailure(null);
+          setHandoffOpen(true);
+        }
       } else if (res.status === 429) {
         setMessages((p) => [...p, {
           id: generateId(), sender: 'bot',
@@ -284,6 +343,66 @@ export default function EmbedPageClient({ botId }: { botId: string }) {
       setIsSending(false);
     }
   }, [inputText, isSending, activeBotId, sessionId, leadCaptured, conversationHistory]);
+
+  // ── Submit the human-handoff request ──────────────────────────────────
+  const submitHandoff = useCallback(async () => {
+    if (handoffSubmitting || leadCaptured) return;
+
+    const name = handoff.name.trim().slice(0, NAME_MAX);
+    const email = handoff.email.trim().toLowerCase();
+    const issue = handoff.issue.trim().slice(0, QUERY_MAX);
+
+    const errors: Partial<Record<keyof HandoffDetails, string>> = {};
+    if (!name) errors.name = 'Please enter your name.';
+    if (!email) errors.email = 'Please enter your email address.';
+    else if (!EMAIL_RE.test(email)) errors.email = 'Please enter a valid email address.';
+    if (!issue) errors.issue = 'Please describe your issue.';
+    setHandoffErrors(errors);
+    if (Object.keys(errors).length > 0) return;
+
+    setHandoffSubmitting(true);
+    setHandoffFailure(null);
+    try {
+      const res = await fetch('/api/chat/lead', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          botId: activeBotId,
+          sessionId,
+          name,
+          email,
+          user_query: issue,
+        }),
+      });
+      const data = await res.json().catch(() => ({}));
+
+      if (res.ok) {
+        setLeadCaptured(true);
+        try {
+          sessionStorage.setItem('bbot_lead_captured', 'true');
+        } catch {}
+        setHandoffOpen(false);
+        setMessages((p) => [
+          ...p,
+          {
+            id: generateId(),
+            sender: 'bot',
+            text: `Thanks ${name} — your request has been submitted and saved with the email ${email}. The team will see it in their dashboard.`,
+          },
+        ]);
+      } else {
+        setHandoffFailure(
+          typeof data?.error === 'string' && data.error
+            ? data.error
+            : 'We could not submit your request. Please try again.'
+        );
+      }
+    } catch {
+      setHandoffFailure('Network error. Check your connection and try again.');
+    } finally {
+      setHandoffSubmitting(false);
+    }
+  }, [handoff, handoffSubmitting, leadCaptured, activeBotId, sessionId]);
 
   // ── Send feedback (👍 / 👎) ───────────────────────────────────────────────
   const sendFeedback = useCallback(async (msg: Message, rating: 'up' | 'down') => {
@@ -427,6 +546,26 @@ export default function EmbedPageClient({ botId }: { botId: string }) {
           border: 1px solid rgba(0,0,0,0.06);
           box-shadow: 0 2px 5px rgba(0,0,0,0.04);
           animation: bb-fadein 0.18s ease both;
+        }
+        /* Human agent reply — always white so team text stays readable */
+        .bb-msg.bot.agent {
+          background: #ffffff; color: #18181b;
+          border: 1px solid rgba(16,185,129,0.35);
+        }
+        .bb-agent-tag {
+          align-self: flex-start; margin: 0 0 3px 4px;
+          font-size: 0.66rem; font-weight: 700; letter-spacing: 0.02em;
+          color: #059669;
+        }
+        #bb-agent-banner {
+          flex-shrink: 0; padding: 7px 18px;
+          background: #ecfdf5; color: #065f46;
+          border-top: 1px solid rgba(16,185,129,0.25);
+          font-size: 0.72rem; font-weight: 600;
+          display: flex; align-items: center; gap: 7px;
+        }
+        #bb-agent-banner .bb-dot-agent {
+          width: 7px; height: 7px; border-radius: 50%; background: #10b981; flex-shrink: 0;
         }
 
         /* ── Markdown inside bot messages ──────────────────────────────── */
@@ -586,6 +725,51 @@ export default function EmbedPageClient({ botId }: { botId: string }) {
           transform: none; box-shadow: none;
         }
         #bb-send svg { width: 17px; height: 17px; fill: currentColor; margin-left: 2px; }
+
+        /* ── Human-handoff form ─────────────────────────────────────────────
+           Fixed white surface with its own text colors: the bot theme can set
+           any primary/bubble color, so this must not inherit chat contrast. */
+        .bb-handoff {
+          align-self: stretch;
+          background: #ffffff; color: #18181b;
+          border: 1px solid rgba(0,0,0,0.12);
+          border-radius: 14px; padding: 14px;
+          box-shadow: 0 4px 16px rgba(0,0,0,0.08);
+          animation: bb-fadein 0.18s ease both;
+        }
+        .bb-handoff-title { font-weight: 700; font-size: 0.95rem; }
+        .bb-handoff-sub {
+          font-size: 0.78rem; color: #52525b; margin: 2px 0 10px;
+        }
+        .bb-handoff-label {
+          display: block; font-size: 0.75rem; font-weight: 600;
+          color: #3f3f46; margin: 8px 0 4px;
+        }
+        .bb-handoff-input {
+          width: 100%; box-sizing: border-box;
+          border: 1px solid #d4d4d8; border-radius: 8px;
+          padding: 8px 10px; font-size: 0.85rem; font-family: inherit;
+          color: #18181b; background: #ffffff; outline: none;
+        }
+        .bb-handoff-input:focus { border-color: #18181b; }
+        .bb-handoff-input:disabled { background: #f4f4f5; cursor: not-allowed; }
+        .bb-handoff-textarea { min-height: 78px; resize: vertical; }
+        .bb-handoff-err {
+          color: #b91c1c; font-size: 0.75rem; margin-top: 4px;
+        }
+        .bb-handoff-actions {
+          display: flex; gap: 8px; align-items: center; margin-top: 12px;
+        }
+        .bb-handoff-submit {
+          background: #18181b; color: #ffffff; border: none;
+          border-radius: 8px; padding: 8px 14px;
+          font-size: 0.82rem; font-weight: 600; cursor: pointer;
+        }
+        .bb-handoff-submit:disabled { opacity: 0.6; cursor: default; }
+        .bb-handoff-cancel {
+          background: none; border: none; color: #52525b;
+          font-size: 0.8rem; cursor: pointer; padding: 8px 6px;
+        }
       `}</style>
 
       {/*
@@ -633,8 +817,9 @@ export default function EmbedPageClient({ botId }: { botId: string }) {
               const fb = messageFeedback[msg.id];
               const isPending = fb === 'pending';
               return (
-                <div key={msg.id} className={`bb-msg-wrapper ${msg.sender}`}>
-                  <div className={`bb-msg ${msg.sender}`}>
+                <div key={msg.id} className={`bb-msg-wrapper ${msg.sender === 'agent' ? 'bot' : msg.sender}`}>
+                  {msg.sender === 'agent' && <div className="bb-agent-tag">From our team</div>}
+                  <div className={`bb-msg ${msg.sender === 'agent' ? 'bot agent' : msg.sender}`}>
                     {msg.sender === 'bot' ? (
                       <ReactMarkdown remarkPlugins={[remarkGfm]}>
                         {msg.text}
@@ -676,6 +861,91 @@ export default function EmbedPageClient({ botId }: { botId: string }) {
                 <div className="bb-typing-dot" />
               </div>
             )}
+            {handoffOpen && !leadCaptured && (
+              <form
+                className="bb-handoff"
+                noValidate
+                onSubmit={(e) => { e.preventDefault(); submitHandoff(); }}
+                aria-label="Request a human agent"
+              >
+                <div className="bb-handoff-title">Talk to a human</div>
+                <div className="bb-handoff-sub">
+                  Share your details and we will log your request for the team.
+                </div>
+
+                <label className="bb-handoff-label" htmlFor="bb-handoff-name">
+                  Name
+                </label>
+                <input
+                  id="bb-handoff-name"
+                  className="bb-handoff-input"
+                  type="text"
+                  maxLength={NAME_MAX}
+                  autoComplete="name"
+                  placeholder="Your name"
+                  value={handoff.name}
+                  onChange={(e) => setHandoff((p) => ({ ...p, name: e.target.value }))}
+                  disabled={handoffSubmitting}
+                  aria-invalid={!!handoffErrors.name}
+                />
+                {handoffErrors.name && <div className="bb-handoff-err">{handoffErrors.name}</div>}
+
+                <label className="bb-handoff-label" htmlFor="bb-handoff-email">
+                  Email
+                </label>
+                <input
+                  id="bb-handoff-email"
+                  className="bb-handoff-input"
+                  type="email"
+                  maxLength={254}
+                  autoComplete="email"
+                  placeholder="you@example.com"
+                  value={handoff.email}
+                  onChange={(e) => setHandoff((p) => ({ ...p, email: e.target.value }))}
+                  disabled={handoffSubmitting}
+                  aria-invalid={!!handoffErrors.email}
+                />
+                {handoffErrors.email && <div className="bb-handoff-err">{handoffErrors.email}</div>}
+
+                <label className="bb-handoff-label" htmlFor="bb-handoff-issue">
+                  What do you need help with?
+                </label>
+                <textarea
+                  id="bb-handoff-issue"
+                  className="bb-handoff-input bb-handoff-textarea"
+                  rows={4}
+                  maxLength={QUERY_MAX}
+                  placeholder="Describe the issue"
+                  value={handoff.issue}
+                  onChange={(e) => setHandoff((p) => ({ ...p, issue: e.target.value }))}
+                  disabled={handoffSubmitting}
+                  aria-invalid={!!handoffErrors.issue}
+                />
+                {handoffErrors.issue && <div className="bb-handoff-err">{handoffErrors.issue}</div>}
+
+                {handoffFailure && (
+                  <div className="bb-handoff-err" role="alert">{handoffFailure}</div>
+                )}
+
+                <div className="bb-handoff-actions">
+                  <button
+                    type="submit"
+                    className="bb-handoff-submit"
+                    disabled={handoffSubmitting}
+                  >
+                    {handoffSubmitting ? 'Submitting…' : 'Submit request'}
+                  </button>
+                  <button
+                    type="button"
+                    className="bb-handoff-cancel"
+                    onClick={() => { setHandoffOpen(false); setHandoffErrors({}); setHandoffFailure(null); }}
+                    disabled={handoffSubmitting}
+                  >
+                    Cancel
+                  </button>
+                </div>
+              </form>
+            )}
             <div ref={messagesEndRef} />
           </div>
         )}
@@ -693,9 +963,15 @@ export default function EmbedPageClient({ botId }: { botId: string }) {
           </div>
         )}
 
+        {agentHandling && configReady && (
+          <div id="bb-agent-banner">
+            <span className="bb-dot-agent" aria-hidden="true" />
+            A team member is handling this conversation — replies arrive here.
+          </div>
+        )}
+
         {/* Input tray */}
-        <div id="bb-tray">
-          <input
+        <div id="bb-tray">          <input
             ref={inputRef}
             id="bb-input"
             type="text"

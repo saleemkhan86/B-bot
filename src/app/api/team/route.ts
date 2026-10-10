@@ -2,6 +2,7 @@ import { NextRequest, NextResponse } from 'next/server';
 import { createClient } from '@/utils/supabase/server';
 import { supabaseAdmin } from '@/utils/supabase/admin';
 import { rateLimit } from '@/utils/rateLimit';
+import { generateMemberPassword } from '@/utils/password';
 import { isMissingRelation, type TeamMemberRow } from '@/utils/access';
 
 export const dynamic = 'force-dynamic';
@@ -9,7 +10,7 @@ export const dynamic = 'force-dynamic';
 const EMAIL_RE = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
 
 /**
- * GET /api/team — list the authenticated owner's team members and invitations.
+ * GET /api/team — list the authenticated owner's team members.
  * Agents can only ever match rows they own (none), so they get an empty list.
  */
 export async function GET() {
@@ -41,8 +42,13 @@ export async function GET() {
 }
 
 /**
- * POST /api/team — invite a team member (Agent role) by email.
- * Owner-only. Sends the invitation from the server with Admin APIs.
+ * POST /api/team — provision a team member (Agent role) for the caller's own
+ * workspace and return a generated password exactly once.
+ *
+ * No email is sent: the owner relays the credential to the member directly.
+ * This keeps invitations working without SMTP while preserving the invariant
+ * that membership is only ever created for owner_id = authenticated user, so
+ * an agent can never invite into someone else's workspace.
  */
 export async function POST(req: NextRequest) {
   try {
@@ -52,9 +58,6 @@ export async function POST(req: NextRequest) {
       return NextResponse.json({ error: 'Unauthorized' }, { status: 401 });
     }
 
-    // The requester must be an owner in their own workspace — membership rows
-    // can only be created for owner_id = authenticated user, so agents can
-    // never invite on someone else's behalf.
     const ip = req.headers.get('x-forwarded-for')?.split(',')[0]?.trim() || 'unknown';
     if (!rateLimit(`team-invite:owner:${user.id}`, 20, 60 * 60 * 1000)) {
       return NextResponse.json({ error: 'Too many invitations sent. Please try again later.' }, { status: 429 });
@@ -97,9 +100,6 @@ export async function POST(req: NextRequest) {
       }
     }
 
-    const origin = req.nextUrl.origin;
-    const redirectUrl = `${origin}/auth/callback?next=/`;
-
     // Existing membership in this workspace?
     const { data: existingRows, error: existingErr } = await supabaseAdmin
       .from('team_members')
@@ -108,111 +108,79 @@ export async function POST(req: NextRequest) {
       .ilike('email', email)
       .limit(1);
 
-    if (existingErr && !isMissingRelation(existingErr)) {
-      return NextResponse.json({ error: existingErr.message }, { status: 500 });
-    }
     if (existingErr && isMissingRelation(existingErr)) {
       return NextResponse.json({ error: 'Team members are not set up yet. Apply the 20261007_team_members migration.' }, { status: 503 });
+    }
+    if (existingErr) {
+      return NextResponse.json({ error: existingErr.message }, { status: 500 });
     }
     const existing = existingRows?.[0] as TeamMemberRow | undefined;
 
     if (existing?.status === 'accepted') {
-      return NextResponse.json({ error: 'That email is already an active team member.' }, { status: 409 });
-    }
-    if (existing?.status === 'pending') {
-      // Duplicate invitation — resend the sign-in email instead of failing.
-      await supabaseAdmin.auth.signInWithOtp({
-        email,
-        options: { shouldCreateUser: false, emailRedirectTo: redirectUrl },
-      });
-      return NextResponse.json({ member: existing, resent: true });
+      return NextResponse.json(
+        { error: 'That email is already an active team member. Use Reset password to rotate their credential.' },
+        { status: 409 }
+      );
     }
 
-    // Resolve the auth user to attach the membership to.
+    const password = generateMemberPassword();
     let authUserId: string | null = null;
 
-    if (existing?.status === 'revoked') {
-      // Re-invite a previously revoked member: reuse their account.
-      authUserId = existing.user_id;
-      // Clear any revocation ban before re-sending.
-      await supabaseAdmin.auth.admin.updateUserById(authUserId, { ban_duration: 'none' });
-    } else {
-      const { data: invited, error: inviteErr } = await supabaseAdmin.auth.admin.inviteUserByEmail(email, {
-        redirectTo: redirectUrl,
-      });
+    const { data: created, error: createErr } = await supabaseAdmin.auth.admin.createUser({
+      email,
+      password,
+      email_confirm: true,
+    });
 
-      if (invited?.user) {
-        authUserId = invited.user.id;
-      } else if (inviteErr && (inviteErr.code === 'email_exists' || /already registered|already been registered/i.test(inviteErr.message))) {
-        // Email already has an account (e.g. an existing Google owner login).
-        // generateLink returns the existing user without sending an email;
-        // we then send them a magic-link sign-in email instead of an invite.
-        console.log('[team] email already exists, using magic-link fallback for:', email);
-        const { data: linked, error: linkErr } = await supabaseAdmin.auth.admin.generateLink({
-          type: 'magiclink',
-          email,
-          options: { redirectTo: redirectUrl },
-        });
-        if (linkErr || !linked?.user) {
-          console.error('[team] generateLink failed:', linkErr?.message ?? 'no user');
-          return NextResponse.json({ error: 'Failed to invite that email address.' }, { status: 502 });
-        }
-        authUserId = linked.user.id;
-        // A previous revocation may have banned a dedicated agent account whose
-        // membership row was since removed. Clear that ban so re-inviting works,
-        // but never unban an account that owns its own workspace.
-        const { count: existingOwnsBots } = await supabaseAdmin
-          .from('bots')
-          .select('id', { count: 'exact', head: true })
-          .eq('user_id', authUserId);
-        if (!existingOwnsBots) {
-          const { error: unbanErr } = await supabaseAdmin.auth.admin.updateUserById(authUserId, {
-            ban_duration: 'none',
-          });
-          if (unbanErr) {
-            console.error('[team] failed to clear ban on re-invited account:', unbanErr.message);
-          }
-        }
-        const { error: otpErr } = await supabaseAdmin.auth.signInWithOtp({
-          email,
-          options: { shouldCreateUser: false, emailRedirectTo: redirectUrl },
-        });
-        if (otpErr) {
-          console.error('[team] signInWithOtp for existing user failed:', otpErr.message);
-          return NextResponse.json({ error: 'Failed to send the sign-in email.' }, { status: 502 });
-        }
-      } else if (inviteErr) {
-        const rateLimited =
-          inviteErr.code === 'over_email_send_rate_limit' || /rate limit/i.test(inviteErr.message ?? '');
-        // Log the Supabase error code/status only — never tokens or magic links.
-        console.error(
-          `[team] inviteUserByEmail failed (code=${inviteErr.code ?? 'unknown'} status=${inviteErr.status ?? 'unknown'} rateLimited=${rateLimited})`
-        );
+    if (created?.user) {
+      authUserId = created.user.id;
+    } else if (createErr && (createErr.code === 'email_exists' || createErr.code === 'user_already_exists')) {
+      // The mailbox already has an auth account (a past invitation, or a Google
+      // owner login). Adopt it only when it is not somebody's own workspace.
+      const { data: probe, error: probeErr } = await supabaseAdmin.auth.admin.generateLink({
+        type: 'magiclink',
+        email,
+      });
+      const existingUserId = probe?.user?.id ?? null;
+      if (probeErr || !existingUserId) {
+        console.error('[team] could not resolve existing auth user (code=%s)', probeErr?.code ?? 'unknown');
+        return NextResponse.json({ error: 'Failed to prepare that account. Please try again.' }, { status: 502 });
+      }
+
+      const { count: targetOwnsBots } = await supabaseAdmin
+        .from('bots')
+        .select('id', { count: 'exact', head: true })
+        .eq('user_id', existingUserId);
+
+      if (targetOwnsBots) {
+        // Never overwrite the credential of a real workspace owner.
         return NextResponse.json(
-          {
-            error: rateLimited
-              ? 'The email provider is rate limited right now. Please try again in an hour.'
-              : 'Failed to send the invitation. Please try again later.',
-            code: inviteErr.code ?? 'invite_failed',
-          },
-          { status: rateLimited ? 429 : 502 }
+          { error: 'That email already owns a B.bot workspace and cannot be added as a team member.' },
+          { status: 409 }
         );
       }
+
+      const { error: pwErr } = await supabaseAdmin.auth.admin.updateUserById(existingUserId, {
+        password,
+        email_confirm: true,
+        ban_duration: 'none',
+      });
+      if (pwErr) {
+        console.error('[team] failed to set password on existing account (code=%s)', pwErr.code ?? 'unknown');
+        return NextResponse.json({ error: 'Failed to prepare that account. Please try again.' }, { status: 502 });
+      }
+      authUserId = existingUserId;
+    } else if (createErr) {
+      // Never log the credential itself; the code is what matters here.
+      console.error('[team] createUser failed (code=%s status=%s)', createErr.code ?? 'unknown', createErr.status ?? 'unknown');
+      return NextResponse.json(
+        { error: 'Failed to create the team account. Please try again later.', code: createErr.code ?? 'provision_failed' },
+        { status: 502 }
+      );
     }
 
     if (!authUserId) {
-      return NextResponse.json({ error: 'Failed to create the invitation.' }, { status: 502 });
-    }
-
-    // If re-inviting a revoked member, make sure the magic link goes out too.
-    if (existing?.status === 'revoked') {
-      const { error: otpErr } = await supabaseAdmin.auth.signInWithOtp({
-        email,
-        options: { shouldCreateUser: false, emailRedirectTo: redirectUrl },
-      });
-      if (otpErr) {
-        console.error('[team] signInWithOtp for revoked member failed:', otpErr.message);
-      }
+      return NextResponse.json({ error: 'Failed to create the team account.' }, { status: 502 });
     }
 
     const { data: member, error: upsertErr } = await supabaseAdmin
@@ -223,9 +191,9 @@ export async function POST(req: NextRequest) {
           user_id: authUserId,
           email,
           role: 'agent',
-          status: 'pending',
-          invited_at: new Date().toISOString(),
-          accepted_at: null,
+          status: 'accepted',
+          invited_at: existing?.invited_at ?? new Date().toISOString(),
+          accepted_at: new Date().toISOString(),
         },
         { onConflict: 'owner_id,user_id' }
       )
@@ -237,9 +205,10 @@ export async function POST(req: NextRequest) {
       return NextResponse.json({ error: upsertErr.message }, { status: 500 });
     }
 
-    return NextResponse.json({ member }, { status: 201 });
+    // Returned once, never persisted, never logged.
+    return NextResponse.json({ member, password }, { status: existing ? 200 : 201 });
   } catch (err: unknown) {
-    const msg = err instanceof Error ? err.message : 'Error inviting team member';
+    const msg = err instanceof Error ? err.message : 'Error creating team member';
     console.error('[team] unexpected error:', msg);
     return NextResponse.json({ error: msg }, { status: 500 });
   }

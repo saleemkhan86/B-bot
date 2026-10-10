@@ -83,7 +83,9 @@ export async function GET(req: NextRequest, { params }: RouteParams) {
       visitor: s.visitor_identifier || `Visitor ${s.id.slice(0, 4)}`,
       status: s.status,
       priority: s.priority,
-      user_email: s.user_email,
+      // chat_sessions has no `user_email` column; the visitor email lives on
+      // visitor_email. Reading the wrong name made every session look anonymous.
+      user_email: s.visitor_email ?? null,
       last_message_at: s.last_message_at,
       created_at: s.created_at,
       messages: messagesBySession.get(s.id) || [],

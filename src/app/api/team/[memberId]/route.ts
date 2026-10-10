@@ -1,6 +1,7 @@
 import { NextRequest, NextResponse } from 'next/server';
 import { createClient } from '@/utils/supabase/server';
 import { supabaseAdmin } from '@/utils/supabase/admin';
+import { generateMemberPassword } from '@/utils/password';
 import { isMissingRelation, type TeamMemberRow } from '@/utils/access';
 
 export const dynamic = 'force-dynamic';
@@ -74,12 +75,16 @@ export async function DELETE(_req: NextRequest, { params }: RouteParams) {
         .limit(1);
 
       if (!ownBots && !otherMemberships?.length) {
+        // Also destroy the shared credential: a revoked member who kept the
+        // password could otherwise re-sign-in on any future route that trusts
+        // the auth account. Random value, never shown to anyone.
         const { error: banErr } = await supabaseAdmin.auth.admin.updateUserById(member.user_id, {
           ban_duration: '876600h',
+          password: generateMemberPassword(),
         });
         if (banErr) {
           // Non-fatal: membership revocation already removes all data access.
-          console.error('[team] failed to ban revoked member auth user:', banErr.message);
+          console.error('[team] failed to revoke member auth user (code=%s)', banErr.code ?? 'unknown');
         }
       }
     }

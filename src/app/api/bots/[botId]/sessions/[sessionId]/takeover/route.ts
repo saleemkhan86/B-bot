@@ -48,21 +48,26 @@ export async function PATCH(req: NextRequest, { params }: RouteParams) {
       );
     }
 
-    // Update the session
+    // Update the session — bot_id is part of the filter so a session id from
+    // another workspace can never be flipped.
     const { data: updated, error: updateErr } = await supabaseAdmin
       .from('chat_sessions')
       .update({ status: newStatus })
       .eq('id', sessionId)
       .eq('bot_id', botId)
       .select('id, status')
-      .single();
+      .maybeSingle();
 
-    if (updateErr || !updated) {
+    if (updateErr) {
       console.error('[Takeover API] Update error:', updateErr?.message);
       return NextResponse.json(
-        { error: updateErr?.message ?? 'Session update failed' },
+        { error: updateErr.message ?? 'Session update failed' },
         { status: 500 }
       );
+    }
+
+    if (!updated) {
+      return NextResponse.json({ error: 'Session not found for this assistant' }, { status: 404 });
     }
 
     return NextResponse.json({ session: updated });
