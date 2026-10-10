@@ -3,26 +3,18 @@ import { createClient } from '@supabase/supabase-js';
 import { createClient as createAuthClient } from '@/utils/supabase/server';
 import { resolveBotAccess } from '@/utils/access';
 import { createIngestionJob, runIngestionPipeline } from '@/utils/rag/ingestion';
+import { getPlanConfig } from '@/config/plans';
 
 export const dynamic = 'force-dynamic';
 
-// ── Plan Quotas ────────────────────────────────────────────────
-const PLAN_QUOTAS: Record<string, { charLimit: number; maxBots: number; maxPages: number; label: string }> = {
-  try_it:  { charLimit:    500_000, maxBots: 1, maxPages: 200, label: 'Try It'  },
-  starter: { charLimit:  2_500_000, maxBots: 2, maxPages: 1000, label: 'Starter' },
-  apex:    { charLimit: 25_000_000, maxBots: 4, maxPages: 10000, label: 'Apex'    },
-  pro:     { charLimit:  2_500_000, maxBots: 2, maxPages: 1000, label: 'Pro'     },
-};
-const DEFAULT_QUOTA = PLAN_QUOTAS.try_it;
-
 // ── CORS Helper ───────────────────────────────────────────────
-// Include both the production origin (fawzbot11) and localhost for dev.
+// Include both the production origin (app.bbot.fawzxenon.com) and localhost for dev.
 // NOTE: estateflow11.netlify.app was a stale leftover from a different project.
 function getCorsHeaders(req: Request) {
   const origin = req.headers.get('origin') || '';
 
   const allowedOrigins = [
-    'https://fawzbot11.netlify.app',   // ← production B.bot frontend
+    'https://app.bbot.fawzxenon.com',   // ← production B.bot frontend
     'http://localhost:5173',
     'http://localhost:3000',
     'http://127.0.0.1:5173',
@@ -30,7 +22,7 @@ function getCorsHeaders(req: Request) {
   ];
 
   // Always start with a safe fallback; override if origin is in the allow-list.
-  let allowedOrigin = 'https://fawzbot11.netlify.app';
+  let allowedOrigin = 'https://app.bbot.fawzxenon.com';
   if (origin) {
     const isAllowed =
       allowedOrigins.includes(origin) ||
@@ -161,8 +153,45 @@ export async function POST(req: Request) {
 
     const tenantId = botRow.user_id as string | undefined;
 
-    // Use default quota for all bots (plan lookup requires a subscriptions table query; keep it simple for now)
-    const quota = DEFAULT_QUOTA;
+    // Resolve the owner's plan tier from subscriptions (active) or users.plan fallback.
+    let planTier = 'try_it';
+    if (tenantId) {
+      const { data: subData } = await adminDb
+        .from('subscriptions')
+        .select('plan, status')
+        .eq('user_id', tenantId)
+        .order('created_at', { ascending: false })
+        .maybeSingle();
+
+      if (subData && (subData.status === 'active' || subData.status === 'trialing')) {
+        planTier = subData.plan || 'try_it';
+      } else {
+        const { data: userData } = await adminDb
+          .from('users')
+          .select('plan')
+          .eq('id', tenantId)
+          .maybeSingle();
+        planTier = userData?.plan || 'try_it';
+      }
+    }
+
+    const planConfig = getPlanConfig(planTier);
+
+    // Count existing pages for this bot to enforce the total page limit.
+    const { count: existingPageCount } = await adminDb
+      .from('website_data')
+      .select('*', { count: 'exact', head: true })
+      .eq('bot_id', targetBotId);
+
+    const remainingPages = Math.max(0, planConfig.maxPages - (existingPageCount || 0));
+    if (remainingPages <= 0) {
+      return NextResponse.json(
+        { error: `Page limit reached for your plan (${planConfig.maxPages} pages). Upgrade to add more.` },
+        { status: 429, headers: corsHeaders }
+      );
+    }
+
+    const scrapeLimit = Math.min(planConfig.maxPages, remainingPages, 15);
 
     // 4. Create ingestion job record
     const jobId = await createIngestionJob(targetBotId, targetUrl, tenantId);
@@ -178,7 +207,7 @@ export async function POST(req: Request) {
       targetBotId,
       targetUrl,
       tenantId,
-      Math.min(quota.maxPages, 15)
+      scrapeLimit
     );
 
     if (!pipelineResult.success) {
@@ -205,7 +234,7 @@ export async function POST(req: Request) {
         pages_crawled: pipelineResult.pagesCrawled,
         chunks_saved: pipelineResult.totalChunks,
         total_chars: pipelineResult.totalChars,
-        quota_limit: quota.charLimit,
+        quota_limit: planConfig.maxPages,
       },
       { status: 200, headers: corsHeaders }
     );

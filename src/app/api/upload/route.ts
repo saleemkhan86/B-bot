@@ -1,13 +1,14 @@
 import { NextResponse } from 'next/server';
 import { createServerClient } from '@supabase/ssr';
 import { cookies } from 'next/headers';
+import { getPlanConfig } from '@/config/plans';
 
 export const dynamic = 'force-dynamic';
 
 function getCorsHeaders(req: Request) {
   const origin = req.headers.get('origin');
   const allowedOrigins = [
-    'https://fawzbot11.netlify.app',   // ← production B.bot frontend
+    'https://app.bbot.fawzxenon.com',   // ← production B.bot frontend
     'http://localhost:5173',
     'http://localhost:3000',
     'http://127.0.0.1:5173',
@@ -15,7 +16,7 @@ function getCorsHeaders(req: Request) {
     'null'
   ];
 
-  let allowedOrigin = 'https://fawzbot11.netlify.app';
+  let allowedOrigin = 'https://app.bbot.fawzxenon.com';
   if (origin) {
     const isAllowed = allowedOrigins.includes(origin) ||
       origin.startsWith('http://localhost:') ||
@@ -156,6 +157,40 @@ export async function POST(req: Request) {
         },
       }
     );
+
+    // ── 2b. Enforce plan page limits ─────────────────────────────────────────
+    let planTier = 'try_it';
+    const { data: subData } = await adminSupabase
+      .from('subscriptions')
+      .select('plan, status')
+      .eq('user_id', user.id)
+      .order('created_at', { ascending: false })
+      .maybeSingle();
+
+    if (subData && (subData.status === 'active' || subData.status === 'trialing')) {
+      planTier = subData.plan || 'try_it';
+    } else {
+      const { data: userData } = await adminSupabase
+        .from('users')
+        .select('plan')
+        .eq('id', user.id)
+        .maybeSingle();
+      planTier = userData?.plan || 'try_it';
+    }
+
+    const planConfig = getPlanConfig(planTier);
+
+    const { count: existingPageCount } = await adminSupabase
+      .from('website_data')
+      .select('*', { count: 'exact', head: true })
+      .eq('bot_id', botId);
+
+    if ((existingPageCount || 0) >= planConfig.maxPages) {
+      return NextResponse.json(
+        { error: `Page limit reached for your plan (${planConfig.maxPages} pages). Upgrade to add more.` },
+        { status: 429, headers: corsHeaders }
+      );
+    }
 
     // ── 3. Chunk text & generate embeddings ─────────────────────────────────
     const chunks = chunkText(content);

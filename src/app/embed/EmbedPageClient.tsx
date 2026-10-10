@@ -953,7 +953,7 @@ export default function EmbedPageClient({ botId }: { botId: string }) {
         {!config.remove_branding && configReady && (
           <div className="bb-branding">
             <a
-              href="https://fawzbot11.netlify.app/"
+              href="https://app.bbot.fawzxenon.com/"
               target="_blank"
               rel="noopener noreferrer"
               style={{ color: '#52525b', textDecoration: 'none', fontSize: '11px' }}

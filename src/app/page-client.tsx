@@ -752,6 +752,36 @@ export default function Dashboard() {
     }
   };
 
+  // Handle Checkout
+  const handleCheckout = async (planTier: string, billingCycle: string) => {
+    if (!user?.email) return;
+    setCheckoutLoading(true);
+    try {
+      const res = await fetch("/api/payments/checkout", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          planTier,
+          billingCycle,
+          userEmail: user.email,
+        }),
+      });
+      const data = await res.json();
+      if (!res.ok || data.error) {
+        alert(data.error || "Failed to start checkout");
+        return;
+      }
+      if (data.url) {
+        window.location.href = data.url;
+      }
+    } catch (err: unknown) {
+      const msg = err instanceof Error ? err.message : "Checkout failed";
+      alert(msg);
+    } finally {
+      setCheckoutLoading(false);
+    }
+  };
+
   // Save Factory Settings (Module 2)
   const handleSaveFactory = async (e: React.FormEvent) => {
     e.preventDefault();
@@ -2027,7 +2057,7 @@ export default function Dashboard() {
                             className="text-[11px] text-center text-gray-400 py-1 border-t border-black/10 font-medium"
                           >
                             <a
-                              href="https://fawzbot11.netlify.app/"
+                              href="https://app.bbot.fawzxenon.com/"
                               target="_blank"
                               rel="noopener noreferrer"
                               style={{ color: "#94a3b8", textDecoration: "none", fontSize: "11px" }}
@@ -2777,7 +2807,7 @@ export default function Dashboard() {
                   </div>
                   <button
                     onClick={() => {
-                      const snippet = `<script>\n  window.BBotConfig = { botId: "${currentBotId || 'YOUR_BOT_ID'}" };\n</script>\n<script src="https://fawzbot11.netlify.app/widget.js" async></script>`;
+                      const snippet = `<script>\n  window.BBotConfig = { botId: "${currentBotId || 'YOUR_BOT_ID'}" };\n</script>\n<script src="https://app.bbot.fawzxenon.com/widget.js" async></script>`;
                       navigator.clipboard.writeText(snippet);
                       setCopiedCode(true);
                       setTimeout(() => setCopiedCode(false), 2000);
@@ -2793,7 +2823,7 @@ export default function Dashboard() {
 {`<script>
   window.BBotConfig = { botId: "${currentBotId || 'YOUR_BOT_ID'}" };
 </script>
-<script src="https://fawzbot11.netlify.app/widget.js" async></script>`}
+<script src="https://app.bbot.fawzxenon.com/widget.js" async></script>`}
                   </code>
                 </div>
               </div>
@@ -3200,6 +3230,128 @@ export default function Dashboard() {
                       </p>
                     </div>
                   </div>
+                </div>
+              )}
+
+              {/* Subscription & Billing (owner only) */}
+              {!agentOnly && (
+                <div className="bg-white dark:bg-[#111] rounded-2xl border border-gray-100 dark:border-gray-800/80 shadow-sm p-6 space-y-6">
+                  <div className="flex items-center justify-between">
+                    <div>
+                      <h2 className="text-base font-semibold text-gray-900 dark:text-white">Subscription & Billing</h2>
+                      <p className="text-xs text-gray-500 dark:text-gray-400 mt-0.5">Manage your plan and billing details.</p>
+                    </div>
+                  </div>
+
+                  {/* Current plan */}
+                  <div className="p-4 rounded-xl border border-gray-100 dark:border-gray-800 bg-gray-50/50 dark:bg-[#0b0b0b]">
+                    <div className="flex items-center justify-between">
+                      <div>
+                        <p className="text-xs font-medium text-gray-500 dark:text-gray-400">Current Plan</p>
+                        <p className="text-lg font-bold text-gray-900 dark:text-white mt-0.5">
+                          {(userPlan || "try_it").toUpperCase()}
+                        </p>
+                      </div>
+                      <div className="text-right">
+                        <p className="text-xs font-medium text-gray-500 dark:text-gray-400">Status</p>
+                        <p className={`text-sm font-semibold mt-0.5 ${
+                          subscriptionInfo.status === "active" ? "text-emerald-500" :
+                          subscriptionInfo.status === "trialing" ? "text-indigo-500" :
+                          "text-gray-400"
+                        }`}>
+                          {subscriptionInfo.status === "active" ? "Active" :
+                           subscriptionInfo.status === "trialing" ? "Trial" :
+                           subscriptionInfo.status}
+                        </p>
+                      </div>
+                    </div>
+                    {subscriptionInfo.current_period_end && (
+                      <p className="text-xs text-gray-500 dark:text-gray-400 mt-3">
+                        Current period ends {new Date(subscriptionInfo.current_period_end).toLocaleDateString()}
+                      </p>
+                    )}
+                  </div>
+
+                  {/* Plan cards */}
+                  <div className="space-y-3">
+                    <p className="text-xs font-semibold text-gray-500 dark:text-gray-400 uppercase tracking-wide">Available Plans</p>
+                    <div className="grid grid-cols-1 md:grid-cols-3 gap-3">
+                      {[
+                        { tier: "ascent", name: "Ascent", price: { monthly: 19, annual: 15 }, bots: 2, pages: 500, messages: 8000 },
+                        { tier: "starter", name: "Starter", price: { monthly: 39, annual: 31 }, bots: 4, pages: 1000, messages: 12000 },
+                        { tier: "apex", name: "Apex", price: { monthly: 79, annual: 63 }, bots: 8, pages: 3000, messages: 18000 },
+                      ].map((plan) => {
+                        const isCurrent = userPlan === plan.tier;
+                        return (
+                          <div
+                            key={plan.tier}
+                            className={`p-4 rounded-xl border ${
+                              isCurrent
+                                ? "border-indigo-500/50 bg-indigo-500/5"
+                                : "border-gray-100 dark:border-gray-800 bg-gray-50/50 dark:bg-[#0b0b0b]"
+                            }`}
+                          >
+                            <p className="text-sm font-bold text-gray-900 dark:text-white">{plan.name}</p>
+                            <p className="text-xs text-gray-500 dark:text-gray-400 mt-1">
+                              {plan.bots} bots · {plan.pages} pages · {plan.messages.toLocaleString()} msgs/mo
+                            </p>
+                            <div className="mt-3">
+                              <span className="text-lg font-bold text-gray-900 dark:text-white">${plan.price.monthly}</span>
+                              <span className="text-xs text-gray-500 dark:text-gray-400">/mo</span>
+                            </div>
+                            <button
+                              onClick={() => handleCheckout(plan.tier, "monthly")}
+                              disabled={isCurrent || checkoutLoading}
+                              className={`mt-3 w-full py-2 rounded-lg text-xs font-semibold transition ${
+                                isCurrent
+                                  ? "bg-gray-200 dark:bg-gray-800 text-gray-400 cursor-not-allowed"
+                                  : "bg-indigo-600 hover:bg-indigo-700 text-white"
+                              }`}
+                            >
+                              {isCurrent ? "Current Plan" : checkoutLoading ? "Loading..." : "Upgrade"}
+                            </button>
+                          </div>
+                        );
+                      })}
+                    </div>
+                  </div>
+
+                  {/* Billing history */}
+                  {billingHistory.length > 0 && (
+                    <div className="space-y-3">
+                      <p className="text-xs font-semibold text-gray-500 dark:text-gray-400 uppercase tracking-wide">Billing History</p>
+                      <div className="overflow-x-auto">
+                        <table className="w-full text-xs">
+                          <thead>
+                            <tr className="border-b border-gray-100 dark:border-gray-800">
+                              <th className="text-left py-2 px-3 font-semibold text-gray-500 dark:text-gray-400">Date</th>
+                              <th className="text-left py-2 px-3 font-semibold text-gray-500 dark:text-gray-400">Amount</th>
+                              <th className="text-left py-2 px-3 font-semibold text-gray-500 dark:text-gray-400">Status</th>
+                            </tr>
+                          </thead>
+                          <tbody>
+                            {billingHistory.map((item: any, idx: number) => (
+                              <tr key={idx} className="border-b border-gray-50 dark:border-gray-800/50">
+                                <td className="py-2 px-3 text-gray-700 dark:text-gray-300">
+                                  {new Date(item.created_at).toLocaleDateString()}
+                                </td>
+                                <td className="py-2 px-3 text-gray-700 dark:text-gray-300">
+                                  ${((item.amount || 0) / 100).toFixed(2)}
+                                </td>
+                                <td className="py-2 px-3">
+                                  <span className={`px-2 py-0.5 rounded-full text-[10px] font-semibold ${
+                                    item.status === "succeeded" ? "bg-emerald-500/10 text-emerald-500" : "bg-gray-500/10 text-gray-400"
+                                  }`}>
+                                    {item.status}
+                                  </span>
+                                </td>
+                              </tr>
+                            ))}
+                          </tbody>
+                        </table>
+                      </div>
+                    </div>
+                  )}
                 </div>
               )}
             </div>

@@ -181,6 +181,8 @@ export async function POST(req: NextRequest) {
     }
 
     // ── 5b. Monthly Message Quota Check ───────────────────────
+    // Fail closed: if the quota check itself errors, reject the message rather
+    // than silently allowing unbounded usage.
     try {
       const { data: botOwner } = await db
         .from('bots')
@@ -191,33 +193,54 @@ export async function POST(req: NextRequest) {
       if (botOwner?.user_id) {
         const userId = botOwner.user_id;
 
-        // Fetch user plan tier
         let planTier = 'try_it';
-        const { data: subData } = await db
+        const { data: subData, error: subErr } = await db
           .from('subscriptions')
           .select('plan, status')
           .eq('user_id', userId)
           .order('created_at', { ascending: false })
           .maybeSingle();
 
+        if (subErr) {
+          console.error('[chat/route] subscription lookup failed:', subErr.message);
+          return NextResponse.json(
+            { error: 'Unable to verify your plan. Please try again shortly.' },
+            { status: 503, headers: corsHeaders }
+          );
+        }
+
         if (subData && (subData.status === 'active' || subData.status === 'trialing')) {
           planTier = subData.plan || 'try_it';
         } else {
-          const { data: userData } = await db
+          const { data: userData, error: userErr } = await db
             .from('users')
             .select('plan')
             .eq('id', userId)
             .maybeSingle();
+          if (userErr) {
+            console.error('[chat/route] user plan lookup failed:', userErr.message);
+            return NextResponse.json(
+              { error: 'Unable to verify your plan. Please try again shortly.' },
+              { status: 503, headers: corsHeaders }
+            );
+          }
           planTier = userData?.plan || 'try_it';
         }
 
         const planConfig = getPlanConfig(planTier);
 
-        // Fetch owner bot IDs
-        const { data: ownerBots } = await db
+        const { data: ownerBots, error: botsErr } = await db
           .from('bots')
           .select('id')
           .eq('user_id', userId);
+
+        if (botsErr) {
+          console.error('[chat/route] bot list lookup failed:', botsErr.message);
+          return NextResponse.json(
+            { error: 'Unable to verify your plan. Please try again shortly.' },
+            { status: 503, headers: corsHeaders }
+          );
+        }
 
         const ownerBotIds = (ownerBots || []).map((b: { id: string }) => b.id);
 
@@ -226,11 +249,19 @@ export async function POST(req: NextRequest) {
           firstDayOfMonth.setUTCDate(1);
           firstDayOfMonth.setUTCHours(0, 0, 0, 0);
 
-          const { count: monthlyMessagesCount } = await db
+          const { count: monthlyMessagesCount, error: countErr } = await db
             .from('chat_messages')
             .select('*', { count: 'exact', head: true })
             .in('bot_id', ownerBotIds)
             .gte('created_at', firstDayOfMonth.toISOString());
+
+          if (countErr) {
+            console.error('[chat/route] message count failed:', countErr.message);
+            return NextResponse.json(
+              { error: 'Unable to verify message quota. Please try again shortly.' },
+              { status: 503, headers: corsHeaders }
+            );
+          }
 
           if ((monthlyMessagesCount || 0) >= planConfig.maxMessages) {
             return NextResponse.json(
@@ -241,7 +272,11 @@ export async function POST(req: NextRequest) {
         }
       }
     } catch (quotaErr) {
-      console.warn('[chat/route] quota check failed (continuing):', quotaErr);
+      console.error('[chat/route] quota check failed (rejecting):', quotaErr);
+      return NextResponse.json(
+        { error: 'Unable to verify message quota. Please try again shortly.' },
+        { status: 503, headers: corsHeaders }
+      );
     }
 
     // ── 6. Upsert chat session ─────────────────────────────────
