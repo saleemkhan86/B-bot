@@ -2,6 +2,7 @@ import { NextResponse } from 'next/server';
 import { createServerClient } from '@supabase/ssr';
 import { cookies } from 'next/headers';
 import { getPlanConfig } from '@/config/plans';
+import { fetchUserPlanTier } from '@/utils/billing/entitlements';
 
 export const dynamic = 'force-dynamic';
 
@@ -159,23 +160,16 @@ export async function POST(req: Request) {
     );
 
     // ── 2b. Enforce plan page limits ─────────────────────────────────────────
-    let planTier = 'try_it';
-    const { data: subData } = await adminSupabase
-      .from('subscriptions')
-      .select('plan, status')
-      .eq('user_id', user.id)
-      .order('created_at', { ascending: false })
-      .maybeSingle();
-
-    if (subData && (subData.status === 'active' || subData.status === 'trialing')) {
-      planTier = subData.plan || 'try_it';
-    } else {
-      const { data: userData } = await adminSupabase
-        .from('users')
-        .select('plan')
-        .eq('id', user.id)
-        .maybeSingle();
-      planTier = userData?.plan || 'try_it';
+    // Shared entitlement logic (src/utils/billing/entitlements.ts); fail closed.
+    let planTier = 'free';
+    try {
+      planTier = await fetchUserPlanTier(adminSupabase, user.id, 'free');
+    } catch (planErr) {
+      console.error('Upload API: plan resolution failed:', planErr);
+      return NextResponse.json(
+        { error: 'Unable to verify your plan. Please try again shortly.' },
+        { status: 503, headers: corsHeaders }
+      );
     }
 
     const planConfig = getPlanConfig(planTier);

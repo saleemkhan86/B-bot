@@ -2,6 +2,7 @@ import { NextResponse } from 'next/server';
 import { createClient } from '@supabase/supabase-js';
 import { createClient as createAuthClient } from '@/utils/supabase/server';
 import { resolveBotAccess } from '@/utils/access';
+import { fetchUserPlanTier } from '@/utils/billing/entitlements';
 import { createIngestionJob, runIngestionPipeline } from '@/utils/rag/ingestion';
 import { getPlanConfig } from '@/config/plans';
 
@@ -153,25 +154,18 @@ export async function POST(req: Request) {
 
     const tenantId = botRow.user_id as string | undefined;
 
-    // Resolve the owner's plan tier from subscriptions (active) or users.plan fallback.
-    let planTier = 'try_it';
+    // Resolve the owner's plan tier via shared entitlement logic
+    // (src/utils/billing/entitlements.ts). Fail closed on lookup errors.
+    let planTier = 'free';
     if (tenantId) {
-      const { data: subData } = await adminDb
-        .from('subscriptions')
-        .select('plan, status')
-        .eq('user_id', tenantId)
-        .order('created_at', { ascending: false })
-        .maybeSingle();
-
-      if (subData && (subData.status === 'active' || subData.status === 'trialing')) {
-        planTier = subData.plan || 'try_it';
-      } else {
-        const { data: userData } = await adminDb
-          .from('users')
-          .select('plan')
-          .eq('id', tenantId)
-          .maybeSingle();
-        planTier = userData?.plan || 'try_it';
+      try {
+        planTier = await fetchUserPlanTier(adminDb, tenantId, 'free');
+      } catch (planErr) {
+        console.error('[SCRAPE] plan resolution failed:', planErr);
+        return NextResponse.json(
+          { error: 'Unable to verify your plan. Please try again shortly.' },
+          { status: 503, headers: corsHeaders }
+        );
       }
     }
 

@@ -43,6 +43,9 @@ next-env.d.ts
 # Local Netlify folder
 .netlify
 
+# Supabase CLI local state (version markers, project refs)
+supabase/.temp
+
 
 
 

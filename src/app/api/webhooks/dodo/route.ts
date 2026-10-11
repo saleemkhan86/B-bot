@@ -2,7 +2,9 @@ import { NextResponse } from 'next/server';
 import { createClient } from '@supabase/supabase-js';
 import DodoPayments from 'dodopayments';
 import type { Webhooks } from 'dodopayments/resources/webhooks/webhooks';
-import { isValidPlanTier, getPlanTierByProductId, type PlanTier } from '@/config/plans';
+import { isPaidPlan, getPlanTierByProductId, type PlanTier } from '@/config/plans';
+import { buildEventId, isUniqueViolation } from '@/utils/billing/format';
+import { isSubscriptionEntitled } from '@/utils/billing/entitlements';
 
 export const dynamic = 'force-dynamic';
 
@@ -12,6 +14,7 @@ const HANDLED_EVENT_TYPES = new Set([
   'subscription.plan_changed',
   'subscription.cancelled',
   'subscription.expired',
+  'subscription.failed',
   'subscription.on_hold',
   'payment.succeeded',
 ]);
@@ -26,11 +29,14 @@ function makeAdminDb() {
 
 function resolvePlanTier(metadata: Record<string, string | number | boolean> | undefined, productId: string): PlanTier {
   const metaPlan = metadata?.plan_tier || metadata?.plan_id;
-  if (typeof metaPlan === 'string' && isValidPlanTier(metaPlan)) return metaPlan;
+  // Only purchasable tiers can own a subscription, so `free` is never accepted
+  // even though it is a valid PlanTier value.
+  if (typeof metaPlan === 'string' && isPaidPlan(metaPlan)) return metaPlan as PlanTier;
 
   const byProduct = getPlanTierByProductId(productId);
   if (byProduct) return byProduct;
 
+  // Unrecognised product: grant the cheapest paid tier rather than a higher one.
   return 'try_it';
 }
 
@@ -89,51 +95,34 @@ async function handlePaymentSucceeded(
   const { data } = event;
   const metadata = data.metadata || {};
   const userId = typeof metadata.user_id === 'string' ? metadata.user_id : null;
-  const subscriptionId = data.subscription_id || null;
-  const paymentId = data.payment_id || '';
+  if (!userId) return;
 
-  const eventId = `${event.type}:${paymentId}`;
+  // `total_amount` is already in the currency's minor unit (cents USD, yen JPY,
+  // fils KWD) — store it verbatim; display converts via Intl fraction digits.
+  const eventId = buildEventId(event.type, { paymentId: data.payment_id || '' });
 
-  const { error: dupCheck } = await supabase
-    .from('billing_history')
-    .select('id')
-    .eq('event_id', eventId)
-    .limit(1)
-    .maybeSingle();
-
-  if (dupCheck) {
-    console.warn('[DODO_WEBHOOK] billing_history event_id dedup check failed:', dupCheck.message);
-  }
-
-  const { data: existing } = await supabase
-    .from('billing_history')
-    .select('id')
-    .eq('event_id', eventId)
-    .limit(1)
-    .maybeSingle();
-
-  if (existing) {
-    return;
-  }
-
-  const planTier = resolvePlanTier(metadata, '');
-
-  await supabase.from('billing_history').insert({
+  const { error: insertError } = await supabase.from('billing_history').insert({
     user_id: userId,
-    subscription_id: subscriptionId,
-    plan: planTier,
-    amount: data.total_amount ? data.total_amount / 100 : 0,
-    currency: data.currency || 'usd',
+    subscription_id: data.subscription_id || null,
+    plan: resolvePlanTier(metadata, ''),
+    amount: data.total_amount ?? 0,
+    currency: (data.currency || 'usd').toLowerCase(),
     status: 'paid',
     invoice_url: data.invoice_url || null,
     receipt_url: data.receipt_url || null,
     event_id: eventId,
   });
+
+  // The event_id UNIQUE constraint is the idempotency guard. A 23505 means a
+  // concurrent duplicate delivery already recorded this payment — not an error.
+  if (insertError && !isUniqueViolation(insertError)) {
+    throw insertError;
+  }
 }
 
 async function handleSubscriptionEvent(
   supabase: ReturnType<typeof makeAdminDb>,
-  event: { data: { subscription_id: string; metadata?: Record<string, string | number | boolean>; product_id?: string; next_billing_date?: string; status?: string }; timestamp: string; type: string }
+  event: { data: { subscription_id: string; metadata?: Record<string, string | number | boolean>; product_id?: string; next_billing_date?: string; previous_billing_date?: string; cancel_at_next_billing_date?: boolean; cancelled_at?: string | null; status?: string }; timestamp: string; type: string }
 ) {
   const { data } = event;
   const metadata = data.metadata || {};
@@ -141,65 +130,134 @@ async function handleSubscriptionEvent(
   const subscriptionId = data.subscription_id;
   const productId = data.product_id || '';
   const planTier = resolvePlanTier(metadata, productId);
+  const nowIso = new Date().toISOString();
 
-  const isActiveEvent = event.type === 'subscription.active' || event.type === 'subscription.renewed' || event.type === 'subscription.plan_changed';
+  const upsertRow = {
+    subscription_id: subscriptionId,
+    user_id: userId || '',
+    plan: planTier,
+    billing_cycle: typeof metadata.billing_cycle === 'string' ? metadata.billing_cycle : 'monthly',
+    current_period_end: data.next_billing_date || null,
+    dodo_customer_id: typeof metadata.customer_id === 'string' ? metadata.customer_id : null,
+    updated_at: nowIso,
+  };
 
-  if (isActiveEvent) {
-    if (userId) {
-      await supabase
+  switch (event.type) {
+    case 'subscription.active':
+    case 'subscription.renewed':
+    case 'subscription.plan_changed': {
+      if (!userId) return;
+      const { error } = await supabase
         .from('subscriptions')
-        .upsert({
-          subscription_id: subscriptionId,
-          user_id: userId,
-          plan: planTier,
-          status: 'active',
-          billing_cycle: typeof metadata.billing_cycle === 'string' ? metadata.billing_cycle : 'monthly',
-          current_period_end: data.next_billing_date || null,
-          dodo_customer_id: typeof metadata.customer_id === 'string' ? metadata.customer_id : null,
-          updated_at: new Date().toISOString(),
-        }, { onConflict: 'subscription_id' });
+        .upsert({ ...upsertRow, status: 'active' }, { onConflict: 'subscription_id' });
+      if (error) throw error;
 
-      await supabase
+      const { error: userErr } = await supabase
         .from('users')
         .update({ plan: planTier })
         .eq('id', userId);
+      if (userErr) throw userErr;
+      return;
     }
 
-    const eventId = `${event.type}:${subscriptionId}:${event.timestamp}`;
-    const { data: existing } = await supabase
-      .from('billing_history')
-      .select('id')
-      .eq('event_id', eventId)
-      .limit(1)
-      .maybeSingle();
+    case 'subscription.cancelled': {
+      // Dodo semantics (verified against the SDK Subscription type): a
+      // customer/merchant cancellation sets cancel_at_next_billing_date and the
+      // subscription object still carries next_billing_date = end of the paid
+      // period. Access persists until then, so we store status 'cancelled' and
+      // keep current_period_end — the entitlement layer
+      // (isSubscriptionEntitled) keeps the paid plan until that date and only
+      // then falls back to the free tier. Retention requires at least one
+      // recorded payment; without a period end we cannot honour it either, so
+      // treat the subscription as ended immediately.
+      if (!userId) return;
+      const periodEndMs = data.next_billing_date ? Date.parse(data.next_billing_date) : NaN;
 
-    if (!existing && userId) {
-      await supabase.from('billing_history').insert({
-        user_id: userId,
-        subscription_id: subscriptionId,
-        plan: planTier,
-        amount: 0,
-        currency: 'usd',
-        status: 'paid',
-        event_id: eventId,
-      });
+      // Retention is only owed for time the customer actually paid for. During a
+      // free trial nothing has been charged yet, and Dodo's next_billing_date on
+      // a trial subscription is not guaranteed to be the trial end — honouring
+      // it blindly would hand a day-1 cancellation a full free period.
+      const { count: paidCount, error: paidErr } = await supabase
+        .from('billing_history')
+        .select('id', { count: 'exact', head: true })
+        .eq('subscription_id', subscriptionId)
+        .eq('status', 'paid');
+      if (paidErr) throw paidErr;
+
+      const retainUntilEnd =
+        (paidCount || 0) > 0 &&
+        data.cancel_at_next_billing_date === true &&
+        !Number.isNaN(periodEndMs) &&
+        periodEndMs > Date.now();
+
+      const { error } = await supabase
+        .from('subscriptions')
+        .upsert(
+          { ...upsertRow, status: 'cancelled' },
+          { onConflict: 'subscription_id' }
+        );
+      if (error) throw error;
+
+      if (!retainUntilEnd && userId) {
+        const { error: userErr } = await supabase
+          .from('users')
+          .update({ plan: 'free' })
+          .eq('id', userId);
+        if (userErr) throw userErr;
+      }
+      return;
     }
-  } else {
-    const status = event.type === 'subscription.cancelled' ? 'cancelled'
-      : event.type === 'subscription.expired' ? 'expired'
-      : event.type === 'subscription.on_hold' ? 'paused'
-      : 'inactive';
 
-    await supabase
-      .from('subscriptions')
-      .update({ status, updated_at: new Date().toISOString() })
-      .eq('subscription_id', subscriptionId);
-
-    if (userId && (event.type === 'subscription.cancelled' || event.type === 'subscription.expired')) {
-      await supabase
-        .from('users')
-        .update({ plan: 'try_it' })
-        .eq('id', userId);
+    case 'subscription.on_hold': {
+      // Dodo puts subscriptions on hold after repeated payment failures
+      // (dunning). Store 'paused'; paid entitlement is retained only until the
+      // existing current_period_end via isSubscriptionEntitled, so a hold does
+      // not silently extend access. Recovery arrives as subscription.renewed /
+      // subscription.active, which resets status to 'active'.
+      if (!userId) return;
+      const { error } = await supabase
+        .from('subscriptions')
+        .upsert({ ...upsertRow, status: 'paused' }, { onConflict: 'subscription_id' });
+      if (error) throw error;
+      return;
     }
+
+    case 'subscription.expired':
+    case 'subscription.failed': {
+      // 'expired' = period ended after cancellation; 'failed' = never became
+      // active (e.g. first payment failed). Either way entitlement is over —
+      // downgrade now. Data (bots, chats) is untouched; only the plan drops.
+      if (!userId) return;
+      const status = event.type === 'subscription.expired' ? 'expired' : 'failed';
+      const { error } = await supabase
+        .from('subscriptions')
+        .upsert({ ...upsertRow, status }, { onConflict: 'subscription_id' });
+      if (error) throw error;
+
+      // Downgrade only if no other subscription for this user is still entitled
+      // (e.g. user holds a second, active plan).
+      const { data: siblings, error: sibErr } = await supabase
+        .from('subscriptions')
+        .select('plan, status, current_period_end, created_at, updated_at')
+        .eq('user_id', userId)
+        .neq('subscription_id', subscriptionId);
+      if (sibErr) throw sibErr;
+
+      const stillEntitled = (siblings || []).some((row) =>
+        isSubscriptionEntitled(row as { plan?: string | null; status?: string | null; current_period_end?: string | null }, nowIso)
+      );
+
+      if (!stillEntitled) {
+        const { error: userErr } = await supabase
+          .from('users')
+          .update({ plan: 'free' })
+          .eq('id', userId);
+        if (userErr) throw userErr;
+      }
+      return;
+    }
+
+    default:
+      return;
   }
 }

@@ -3,6 +3,7 @@
 import { useState, useEffect, useCallback, useRef, Fragment } from "react";
 import { useRouter } from "next/navigation";
 import { createClient } from "@/utils/supabase/client";
+import { formatMinorAmount } from "@/utils/billing/format";
 import type { User as SupabaseUser } from "@supabase/supabase-js";
 import {
   AreaChart,
@@ -59,7 +60,7 @@ import {
   UserPlus,
 } from "lucide-react";
 
-import { PLAN_CONFIGS, getPlanConfig, PlanTier } from "@/config/plans";
+import { PLAN_CONFIGS, PLAN_PRICING, getPlanConfig, planTierRank, type PurchasablePlanTier } from "@/config/plans";
 import ReactMarkdown from "react-markdown";
 import remarkGfm from "remark-gfm";
 
@@ -176,14 +177,15 @@ export default function Dashboard() {
 
   // Auth & Profile & Subscription state
   const [user, setUser] = useState<SupabaseUser | null>(null);
-  const [userPlan, setUserPlan] = useState<string>("try_it");
+  const [userPlan, setUserPlan] = useState<string>("free");
   const [subscriptionInfo, setSubscriptionInfo] = useState<{
     status: string;
     current_period_end: string | null;
   }>({ status: 'active', current_period_end: null });
-  const [billingHistory, setBillingHistory] = useState<any[]>([]);
+  const [billingHistory, setBillingHistory] = useState<{ created_at: string; amount: number | string; currency?: string; status: string }[]>([]);
   const [loadingSubscription, setLoadingSubscription] = useState(false);
   const [checkoutLoading, setCheckoutLoading] = useState(false);
+  const [billingCycleChoice, setBillingCycleChoice] = useState<"monthly" | "annual">("monthly");
   const [loading, setLoading] = useState(true);
   const [fullName, setFullName] = useState("");
   const [profileLoading, setProfileLoading] = useState(false);
@@ -397,7 +399,7 @@ export default function Dashboard() {
           const subRes = await fetch('/api/user/subscription');
           const subData = await subRes.json();
           if (subRes.ok && subData.subscription) {
-            setUserPlan(subData.subscription.plan || 'try_it');
+            setUserPlan(subData.subscription.plan || 'free');
             setSubscriptionInfo({
               status: subData.subscription.status || 'active',
               current_period_end: subData.subscription.current_period_end || null,
@@ -3249,18 +3251,18 @@ export default function Dashboard() {
                       <div>
                         <p className="text-xs font-medium text-gray-500 dark:text-gray-400">Current Plan</p>
                         <p className="text-lg font-bold text-gray-900 dark:text-white mt-0.5">
-                          {(userPlan || "try_it").toUpperCase()}
+                          {(userPlan || "free").toUpperCase()}
                         </p>
                       </div>
                       <div className="text-right">
                         <p className="text-xs font-medium text-gray-500 dark:text-gray-400">Status</p>
                         <p className={`text-sm font-semibold mt-0.5 ${
                           subscriptionInfo.status === "active" ? "text-emerald-500" :
-                          subscriptionInfo.status === "trialing" ? "text-indigo-500" :
                           "text-gray-400"
                         }`}>
                           {subscriptionInfo.status === "active" ? "Active" :
-                           subscriptionInfo.status === "trialing" ? "Trial" :
+                           subscriptionInfo.status === "paused" ? "Payment on hold" :
+                           subscriptionInfo.status === "cancelled" ? "Cancels at period end" :
                            subscriptionInfo.status}
                         </p>
                       </div>
@@ -3274,46 +3276,82 @@ export default function Dashboard() {
 
                   {/* Plan cards */}
                   <div className="space-y-3">
-                    <p className="text-xs font-semibold text-gray-500 dark:text-gray-400 uppercase tracking-wide">Available Plans</p>
-                    <div className="grid grid-cols-1 md:grid-cols-3 gap-3">
-                      {[
-                        { tier: "ascent", name: "Ascent", price: { monthly: 19, annual: 15 }, bots: 2, pages: 500, messages: 8000 },
-                        { tier: "starter", name: "Starter", price: { monthly: 39, annual: 31 }, bots: 4, pages: 1000, messages: 12000 },
-                        { tier: "apex", name: "Apex", price: { monthly: 79, annual: 63 }, bots: 8, pages: 3000, messages: 18000 },
-                      ].map((plan) => {
-                        const isCurrent = userPlan === plan.tier;
+                    <div className="flex flex-wrap items-center justify-between gap-2">
+                      <p className="text-xs font-semibold text-gray-500 dark:text-gray-400 uppercase tracking-wide">Available Plans</p>
+                      <div className="flex rounded-lg border border-gray-200 dark:border-gray-800 p-0.5">
+                        {(["monthly", "annual"] as const).map((choice) => (
+                          <button
+                            key={choice}
+                            onClick={() => setBillingCycleChoice(choice)}
+                            className={`px-3 py-1 rounded-md text-xs font-semibold capitalize transition ${
+                              billingCycleChoice === choice
+                                ? "bg-indigo-600 text-white"
+                                : "text-gray-500 dark:text-gray-400 hover:text-gray-900 dark:hover:text-white"
+                            }`}
+                          >
+                            {choice}
+                          </button>
+                        ))}
+                      </div>
+                    </div>
+                    <div className="grid grid-cols-1 md:grid-cols-2 xl:grid-cols-4 gap-3">
+                      {([
+                        { tier: "try_it", name: "Try It" },
+                        { tier: "ascent", name: "Ascent" },
+                        { tier: "starter", name: "Starter" },
+                        { tier: "apex", name: "Apex" },
+                      ] as { tier: PurchasablePlanTier; name: string }[]).map(({ tier, name }) => {
+                        const limits = PLAN_CONFIGS[tier];
+                        const pricing = PLAN_PRICING[tier];
+                        const perMonth = billingCycleChoice === "annual" ? pricing.annualPerMonth : pricing.monthly;
+                        const isCurrent = userPlan === tier;
+                        const isDowngrade = planTierRank(tier) < planTierRank(userPlan);
                         return (
                           <div
-                            key={plan.tier}
+                            key={tier}
                             className={`p-4 rounded-xl border ${
                               isCurrent
                                 ? "border-indigo-500/50 bg-indigo-500/5"
                                 : "border-gray-100 dark:border-gray-800 bg-gray-50/50 dark:bg-[#0b0b0b]"
                             }`}
                           >
-                            <p className="text-sm font-bold text-gray-900 dark:text-white">{plan.name}</p>
+                            <p className="text-sm font-bold text-gray-900 dark:text-white">{name}</p>
                             <p className="text-xs text-gray-500 dark:text-gray-400 mt-1">
-                              {plan.bots} bots · {plan.pages} pages · {plan.messages.toLocaleString()} msgs/mo
+                              {limits.maxBots} bots · {limits.maxPages.toLocaleString()} pages · {limits.maxMessages.toLocaleString()} msgs/mo
                             </p>
                             <div className="mt-3">
-                              <span className="text-lg font-bold text-gray-900 dark:text-white">${plan.price.monthly}</span>
+                              <span className="text-lg font-bold text-gray-900 dark:text-white">${perMonth % 1 === 0 ? perMonth : perMonth.toFixed(2)}</span>
                               <span className="text-xs text-gray-500 dark:text-gray-400">/mo</span>
                             </div>
+                            <p className="text-[11px] text-gray-500 dark:text-gray-400 mt-1">
+                              {billingCycleChoice === "annual"
+                                ? `$${pricing.annualTotal} billed once a year`
+                                : "Billed monthly"}
+                            </p>
                             <button
-                              onClick={() => handleCheckout(plan.tier, "monthly")}
-                              disabled={isCurrent || checkoutLoading}
+                              onClick={() => handleCheckout(tier, billingCycleChoice)}
+                              disabled={isCurrent || isDowngrade || checkoutLoading}
                               className={`mt-3 w-full py-2 rounded-lg text-xs font-semibold transition ${
-                                isCurrent
+                                isCurrent || isDowngrade
                                   ? "bg-gray-200 dark:bg-gray-800 text-gray-400 cursor-not-allowed"
                                   : "bg-indigo-600 hover:bg-indigo-700 text-white"
                               }`}
                             >
-                              {isCurrent ? "Current Plan" : checkoutLoading ? "Loading..." : "Upgrade"}
+                              {isCurrent
+                                ? "Current Plan"
+                                : isDowngrade
+                                  ? "Contact support"
+                                  : checkoutLoading
+                                    ? "Loading..."
+                                    : "Choose"}
                             </button>
                           </div>
                         );
                       })}
                     </div>
+                    <p className="text-[11px] text-gray-400 dark:text-gray-500">
+                      Prices in USD. Changing to a lower plan is handled by support so you are not billed for two subscriptions at once.
+                    </p>
                   </div>
 
                   {/* Billing history */}
@@ -3330,17 +3368,19 @@ export default function Dashboard() {
                             </tr>
                           </thead>
                           <tbody>
-                            {billingHistory.map((item: any, idx: number) => (
+                            {billingHistory.map((item, idx) => (
                               <tr key={idx} className="border-b border-gray-50 dark:border-gray-800/50">
                                 <td className="py-2 px-3 text-gray-700 dark:text-gray-300">
                                   {new Date(item.created_at).toLocaleDateString()}
                                 </td>
                                 <td className="py-2 px-3 text-gray-700 dark:text-gray-300">
-                                  ${((item.amount || 0) / 100).toFixed(2)}
+                                  {Number(item.amount) > 0
+                                    ? formatMinorAmount(Number(item.amount), item.currency || "usd")
+                                    : "—"}
                                 </td>
                                 <td className="py-2 px-3">
                                   <span className={`px-2 py-0.5 rounded-full text-[10px] font-semibold ${
-                                    item.status === "succeeded" ? "bg-emerald-500/10 text-emerald-500" : "bg-gray-500/10 text-gray-400"
+                                    item.status === "paid" ? "bg-emerald-500/10 text-emerald-500" : "bg-gray-500/10 text-gray-400"
                                   }`}>
                                     {item.status}
                                   </span>

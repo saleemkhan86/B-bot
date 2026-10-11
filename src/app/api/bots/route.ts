@@ -3,30 +3,12 @@ import { createClient } from '@/utils/supabase/server';
 import { supabaseAdmin } from '@/utils/supabase/admin';
 import { getPlanConfig } from '@/config/plans';
 import { getActiveMemberships } from '@/utils/access';
+import { fetchUserPlanTier } from '@/utils/billing/entitlements';
 
 export const dynamic = 'force-dynamic';
 
 async function getUserPlanTier(supabase: any, userId: string): Promise<string> {
-  // Check subscriptions table first
-  const { data: subData } = await supabase
-    .from('subscriptions')
-    .select('plan, status')
-    .eq('user_id', userId)
-    .order('created_at', { ascending: false })
-    .maybeSingle();
-
-  if (subData && (subData.status === 'active' || subData.status === 'trialing')) {
-    return subData.plan || 'try_it';
-  }
-
-  // Fallback to users table plan
-  const { data: userData } = await supabase
-    .from('users')
-    .select('plan')
-    .eq('id', userId)
-    .maybeSingle();
-
-  return userData?.plan || 'try_it';
+  return fetchUserPlanTier(supabase, userId, 'free');
 }
 
 // GET /api/bots - Get all bots the logged-in user may access (own + team workspaces)

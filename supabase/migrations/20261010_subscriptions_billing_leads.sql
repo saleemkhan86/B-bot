@@ -12,9 +12,17 @@ CREATE TABLE IF NOT EXISTS public.subscriptions (
     id UUID DEFAULT uuid_generate_v4() PRIMARY KEY,
     user_id UUID NOT NULL REFERENCES public.users(id) ON DELETE CASCADE,
     subscription_id TEXT NOT NULL UNIQUE,  -- Dodo subscription ID (idempotency key)
-    plan TEXT NOT NULL DEFAULT 'try_it',
+    plan TEXT NOT NULL DEFAULT 'free',
+    -- Status values mirror Dodo SubscriptionStatus (pending/active/on_hold/
+    -- cancelled/failed/expired) mapped to app terms:
+    --   active   = paid and current
+    --   paused   = Dodo on_hold (dunning after failed payments)
+    --   cancelled= cancelled; access retained until current_period_end
+    --   expired  = period ended after cancellation
+    --   failed   = never activated (first payment failed)
+    -- 'trialing' is legacy and no longer written by the webhook.
     status TEXT NOT NULL DEFAULT 'inactive'
-        CHECK (status IN ('active', 'trialing', 'past_due', 'cancelled', 'expired', 'inactive', 'paused')),
+        CHECK (status IN ('active', 'trialing', 'past_due', 'cancelled', 'expired', 'failed', 'inactive', 'paused')),
     billing_cycle TEXT NOT NULL DEFAULT 'monthly'
         CHECK (billing_cycle IN ('monthly', 'annual')),
     current_period_start TIMESTAMP WITH TIME ZONE,
@@ -54,7 +62,7 @@ CREATE TABLE IF NOT EXISTS public.billing_history (
     id UUID DEFAULT uuid_generate_v4() PRIMARY KEY,
     user_id UUID NOT NULL REFERENCES public.users(id) ON DELETE CASCADE,
     subscription_id TEXT,
-    plan TEXT NOT NULL DEFAULT 'try_it',
+    plan TEXT NOT NULL DEFAULT 'free',
     amount NUMERIC DEFAULT 0 NOT NULL,
     currency TEXT DEFAULT 'usd',
     status TEXT NOT NULL DEFAULT 'pending'
@@ -251,20 +259,28 @@ END $$;
 -- ==========================================
 -- 6. FIX users.plan DEFAULT
 -- ==========================================
--- New users should start on 'try_it' (free tier), not the legacy 'pro' value.
+-- 'try_it' is a PAID plan ($10/mo). Sign-up grants the non-purchasable 'free'
+-- tier instead, so nobody receives paid limits before paying.
 
-ALTER TABLE public.users ALTER COLUMN plan SET DEFAULT 'try_it';
+ALTER TABLE public.users ALTER COLUMN plan SET DEFAULT 'free';
 
--- Fix the auto-provision trigger to use 'try_it' instead of 'pro'
+-- Fix the auto-provision trigger to use 'free' instead of 'pro'
 CREATE OR REPLACE FUNCTION public.handle_new_user()
 RETURNS TRIGGER AS $$
 BEGIN
   INSERT INTO public.users (id, email, plan)
-  VALUES (new.id, new.email, 'try_it')
+  VALUES (new.id, new.email, 'free')
   ON CONFLICT (id) DO UPDATE SET email = EXCLUDED.email;
   RETURN new;
 END;
 $$ LANGUAGE plpgsql SECURITY DEFINER;
+
+-- Existing accounts provisioned with the legacy 'pro' value would otherwise be
+-- readable as a paid tier. Only values that are not real tiers are touched, so
+-- any genuine purchase history is left alone.
+UPDATE public.users
+SET plan = 'free'
+WHERE plan NOT IN ('free', 'try_it', 'ascent', 'starter', 'apex');
 
 -- ==========================================
 -- 7. MIGRATION COMPLETE

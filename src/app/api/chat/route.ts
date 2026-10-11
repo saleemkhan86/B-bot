@@ -1,6 +1,7 @@
 import { NextResponse, NextRequest } from 'next/server';
 import { createClient as createSupabaseClient } from '@supabase/supabase-js';
 import { getPlanConfig } from '@/config/plans';
+import { fetchUserPlanTier } from '@/utils/billing/entitlements';
 import { rewriteQuery } from '@/utils/rag/queryRewriter';
 import {
   retrieveHybridResult,
@@ -193,38 +194,19 @@ export async function POST(req: NextRequest) {
       if (botOwner?.user_id) {
         const userId = botOwner.user_id;
 
-        let planTier = 'try_it';
-        const { data: subData, error: subErr } = await db
-          .from('subscriptions')
-          .select('plan, status')
-          .eq('user_id', userId)
-          .order('created_at', { ascending: false })
-          .maybeSingle();
-
-        if (subErr) {
-          console.error('[chat/route] subscription lookup failed:', subErr.message);
+        // Shared entitlement logic (src/utils/billing/entitlements.ts): paid
+        // only while a subscription row is entitled — includes cancelled
+        // subscriptions retained until their paid period ends. Throws fail
+        // closed below in the outer catch.
+        let planTier: string;
+        try {
+          planTier = await fetchUserPlanTier(db, userId, 'free');
+        } catch (planErr) {
+          console.error('[chat/route] plan resolution failed:', planErr);
           return NextResponse.json(
             { error: 'Unable to verify your plan. Please try again shortly.' },
             { status: 503, headers: corsHeaders }
           );
-        }
-
-        if (subData && (subData.status === 'active' || subData.status === 'trialing')) {
-          planTier = subData.plan || 'try_it';
-        } else {
-          const { data: userData, error: userErr } = await db
-            .from('users')
-            .select('plan')
-            .eq('id', userId)
-            .maybeSingle();
-          if (userErr) {
-            console.error('[chat/route] user plan lookup failed:', userErr.message);
-            return NextResponse.json(
-              { error: 'Unable to verify your plan. Please try again shortly.' },
-              { status: 503, headers: corsHeaders }
-            );
-          }
-          planTier = userData?.plan || 'try_it';
         }
 
         const planConfig = getPlanConfig(planTier);

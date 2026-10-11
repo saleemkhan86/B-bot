@@ -1,9 +1,31 @@
 import { NextResponse } from 'next/server';
 import DodoPayments from 'dodopayments';
 import { createClient } from '@/utils/supabase/server';
-import { isValidPlanTier, getDodoProductId, isPaidPlan, type PlanTier, type BillingCycle } from '@/config/plans';
+import { isValidPlanTier, getDodoProductId, isPaidPlan, PLAN_TRIAL_DAYS, type PlanTier, type BillingCycle, type PurchasablePlanTier } from '@/config/plans';
 
 export const dynamic = 'force-dynamic';
+
+const FALLBACK_APP_ORIGIN = 'https://app.bbot.fawzxenon.com';
+
+// DODO_MODE is the explicit switch for rehearsals: Test Mode checkout can be
+// exercised from a production build without pointing at live products.
+// Without it, the environment follows NODE_ENV as before.
+function dodoEnvironment(): 'live_mode' | 'test_mode' {
+  const mode = process.env.DODO_MODE;
+  if (mode === 'test_mode' || mode === 'live_mode') return mode;
+  return process.env.NODE_ENV === 'production' ? 'live_mode' : 'test_mode';
+}
+
+function appOrigin(): string {
+  const configured = process.env.NEXT_PUBLIC_APP_URL || FALLBACK_APP_ORIGIN;
+  // Never build a return_url from request data — it would be an open redirect
+  // handed straight to Dodo.
+  try {
+    return new URL(configured).origin;
+  } catch {
+    return FALLBACK_APP_ORIGIN;
+  }
+}
 
 export async function POST(req: Request) {
   try {
@@ -45,7 +67,7 @@ export async function POST(req: Request) {
 
     const dodo = new DodoPayments({
       bearerToken: apiKey,
-      environment: process.env.NODE_ENV === 'production' ? 'live_mode' : 'test_mode',
+      environment: dodoEnvironment(),
     });
 
     const response = await dodo.subscriptions.create({
@@ -62,6 +84,15 @@ export async function POST(req: Request) {
       },
       product_id: productId,
       quantity: 1,
+      // Dodo collects the card on the payment link and charges nothing until
+      // the trial ends. Sent for every tier (0 = charge now) so a stale trial
+      // left on the Dodo product cannot change what the customer is billed.
+      trial_period_days: PLAN_TRIAL_DAYS[tier as PurchasablePlanTier] ?? 0,
+      // Without this Dodo returns no payment_link (it defaults to false), which
+      // is why checkout previously handed back a subscription id where a URL
+      // was expected and the customer went nowhere.
+      payment_link: true,
+      return_url: `${appOrigin()}/?billing=success`,
       metadata: {
         user_id: user.id,
         plan_tier: tier,
@@ -69,7 +100,15 @@ export async function POST(req: Request) {
       },
     });
 
-    return NextResponse.json({ url: response.payment_link || response.subscription_id });
+    if (!response.payment_link) {
+      console.error('[CHECKOUT] Dodo created a subscription without a payment link:', response.subscription_id);
+      return NextResponse.json(
+        { error: 'We could not start the checkout. Please try again or contact support.' },
+        { status: 502 }
+      );
+    }
+
+    return NextResponse.json({ url: response.payment_link, subscriptionId: response.subscription_id });
   } catch (err: unknown) {
     const msg = err instanceof Error ? err.message : String(err);
     console.error('[CHECKOUT_ERROR]:', msg);

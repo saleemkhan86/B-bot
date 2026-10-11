@@ -1,4 +1,4 @@
-export type PlanTier = 'try_it' | 'ascent' | 'starter' | 'apex';
+export type PlanTier = 'free' | 'try_it' | 'ascent' | 'starter' | 'apex';
 
 export interface PlanLimits {
   maxBots: number;
@@ -9,6 +9,15 @@ export interface PlanLimits {
 }
 
 export const PLAN_CONFIGS: Record<PlanTier, PlanLimits> = {
+  // Not purchasable. This is the sign-up state and the downgrade target when a
+  // subscription lapses, so it must stay below every paid tier.
+  free: {
+    maxBots: 1,
+    maxPages: 25,
+    maxMessages: 100,
+    canRemoveBranding: false,
+    supportTier: 'standard',
+  },
   try_it: {
     maxBots: 1,
     maxPages: 200,
@@ -39,7 +48,55 @@ export const PLAN_CONFIGS: Record<PlanTier, PlanLimits> = {
   },
 };
 
+/** Tiers that can be bought; mirrors isPaidPlan and excludes `free`. */
+export type PurchasablePlanTier = keyof typeof PLAN_PRICING;
+
+/**
+ * Card-required Dodo trials, in days. Every purchasable tier is listed on
+ * purpose: checkout always sends this value, so a trial configured (or left
+ * behind) on a Dodo product cannot silently override what we advertise.
+ * 0 means "charge immediately".
+ */
+export const PLAN_TRIAL_DAYS: Record<PurchasablePlanTier, number> = {
+  try_it: 7,
+  ascent: 0,
+  starter: 0,
+  apex: 0,
+};
+
 export const VALID_PLAN_TIERS = Object.keys(PLAN_CONFIGS) as PlanTier[];
+
+/**
+ * Lowest to highest, following the declaration order of PLAN_CONFIGS.
+ * Used to block in-app downgrades: Dodo has no plan-change call here, so
+ * "downgrading" would open a second subscription while the old one keeps
+ * charging.
+ */
+export function planTierRank(plan: string | null | undefined): number {
+  const index = VALID_PLAN_TIERS.indexOf((plan || 'free') as PlanTier);
+  return index === -1 ? 0 : index;
+}
+
+export interface PlanPricing {
+  /** USD charged each month on the monthly cycle. */
+  monthly: number;
+  /** USD per month when billed annually. */
+  annualPerMonth: number;
+  /** USD charged once for the whole annual term. */
+  annualTotal: number;
+}
+
+/**
+ * Prices shown in the dashboard and sent to Dodo as the product choice.
+ * Dodo's product configuration is authoritative for what is actually charged;
+ * these values must be kept in sync with it and with the commercial site.
+ */
+export const PLAN_PRICING: Record<'try_it' | 'ascent' | 'starter' | 'apex', PlanPricing> = {
+  try_it: { monthly: 10, annualPerMonth: 10, annualTotal: 120 },
+  ascent: { monthly: 25, annualPerMonth: 20, annualTotal: 240 },
+  starter: { monthly: 50, annualPerMonth: 30, annualTotal: 360 },
+  apex: { monthly: 105, annualPerMonth: 62.5, annualTotal: 750 },
+};
 
 export const VALID_BILLING_CYCLES = ['monthly', 'annual'] as const;
 export type BillingCycle = (typeof VALID_BILLING_CYCLES)[number];
@@ -51,7 +108,7 @@ export function isValidPlanTier(plan: string): plan is PlanTier {
 export function isPaidPlan(plan: string | null | undefined): boolean {
   if (!plan) return false;
   const p = plan.toLowerCase();
-  return p === 'ascent' || p === 'starter' || p === 'apex';
+  return p === 'try_it' || p === 'ascent' || p === 'starter' || p === 'apex';
 }
 
 /**
@@ -60,6 +117,7 @@ export function isPaidPlan(plan: string | null | undefined): boolean {
  * Format: DODO_PRODUCT_ID_<TIER>_<CYCLE> (e.g., DODO_PRODUCT_ID_STARTER_MONTHLY)
  */
 export function getDodoProductId(plan: PlanTier, cycle: BillingCycle): string | null {
+  if (!isPaidPlan(plan)) return null;
   const envKey = `DODO_PRODUCT_ID_${plan.toUpperCase()}_${cycle.toUpperCase()}`;
   return process.env[envKey] || null;
 }
@@ -74,9 +132,13 @@ export function getPlanTierByProductId(productId: string): PlanTier | null {
 }
 
 export function getPlanConfig(plan: string | null | undefined): PlanLimits {
-  const p = (plan || 'try_it').toLowerCase();
+  const p = (plan || 'free').toLowerCase();
   if (p === 'apex') return PLAN_CONFIGS.apex;
-  if (p === 'starter' || p === 'pro') return PLAN_CONFIGS.starter;
+  if (p === 'starter') return PLAN_CONFIGS.starter;
   if (p === 'ascent') return PLAN_CONFIGS.ascent;
-  return PLAN_CONFIGS.try_it;
+  if (p === 'try_it') return PLAN_CONFIGS.try_it;
+  // Unknown and legacy values (including the pre-billing 'pro' rows) resolve to
+  // the free tier. Mapping 'pro' to a paid plan handed out Starter limits to
+  // every account that had never purchased anything.
+  return PLAN_CONFIGS.free;
 }
