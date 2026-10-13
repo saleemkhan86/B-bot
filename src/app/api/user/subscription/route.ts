@@ -1,17 +1,35 @@
 import { NextResponse } from 'next/server';
-import { createClient } from '@/utils/supabase/server';
 import { supabaseAdmin } from '@/utils/supabase/admin';
+import { resolveRequestUser } from '@/utils/billing/api-auth';
+import {
+  corsHeadersFor,
+  storefrontOriginFromEnv,
+} from '@/utils/billing/checkout-config';
 import { isSubscriptionEntitled } from '@/utils/billing/entitlements';
 
 export const dynamic = 'force-dynamic';
 
-export async function GET() {
-  try {
-    const supabase = await createClient();
-    const { data: { user }, error: userErr } = await supabase.auth.getUser();
+// The commercial site polls this route to confirm a payment landed, so it needs
+// the caller's verified subscription from the same place the dashboard reads it.
+function cors(req: Request) {
+  return corsHeadersFor(
+    req.headers.get('origin'),
+    storefrontOriginFromEnv(),
+    process.env.NODE_ENV !== 'production'
+  );
+}
 
-    if (userErr || !user) {
-      return NextResponse.json({ error: 'Unauthorized' }, { status: 401 });
+export async function OPTIONS(req: Request) {
+  return new NextResponse(null, { status: 204, headers: cors(req) });
+}
+
+export async function GET(req: Request) {
+  const headers = cors(req);
+  try {
+    const user = await resolveRequestUser(req);
+
+    if (!user) {
+      return NextResponse.json({ error: 'Unauthorized' }, { status: 401, headers });
     }
 
     // 1. Get subscriptions (newest first). One user may have several rows over
@@ -24,7 +42,10 @@ export async function GET() {
       .order('created_at', { ascending: false });
 
     if (subsErr) {
-      return NextResponse.json({ error: 'Unable to load subscription. Please retry.' }, { status: 503 });
+      return NextResponse.json(
+        { error: 'Unable to load subscription. Please retry.' },
+        { status: 503, headers }
+      );
     }
 
     // 2. Get user record plan (used only before the first purchase).
@@ -35,7 +56,10 @@ export async function GET() {
       .maybeSingle();
 
     if (userPlanErr) {
-      return NextResponse.json({ error: 'Unable to load subscription. Please retry.' }, { status: 503 });
+      return NextResponse.json(
+        { error: 'Unable to load subscription. Please retry.' },
+        { status: 503, headers }
+      );
     }
 
     // 3. Get billing history (amounts are stored in currency minor units).
@@ -46,7 +70,10 @@ export async function GET() {
       .order('created_at', { ascending: false });
 
     if (histErr) {
-      return NextResponse.json({ error: 'Unable to load billing history. Please retry.' }, { status: 503 });
+      return NextResponse.json(
+        { error: 'Unable to load billing history. Please retry.' },
+        { status: 503, headers }
+      );
     }
 
     const nowIso = new Date().toISOString();
@@ -74,16 +101,19 @@ export async function GET() {
       currentPeriodEnd = null;
     }
 
-    return NextResponse.json({
-      subscription: {
-        plan,
-        status,
-        current_period_end: currentPeriodEnd,
+    return NextResponse.json(
+      {
+        subscription: {
+          plan,
+          status,
+          current_period_end: currentPeriodEnd,
+        },
+        billingHistory: history || [],
       },
-      billingHistory: history || [],
-    });
+      { headers }
+    );
   } catch (err: unknown) {
     const msg = err instanceof Error ? err.message : 'Error fetching subscription';
-    return NextResponse.json({ error: msg }, { status: 500 });
+    return NextResponse.json({ error: msg }, { status: 500, headers });
   }
 }

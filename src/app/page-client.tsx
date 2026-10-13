@@ -60,9 +60,15 @@ import {
   UserPlus,
 } from "lucide-react";
 
-import { PLAN_CONFIGS, PLAN_PRICING, getPlanConfig, planTierRank, type PurchasablePlanTier } from "@/config/plans";
+import { getPlanConfig } from "@/config/plans";
 import ReactMarkdown from "react-markdown";
 import remarkGfm from "remark-gfm";
+
+// Plans and payment are handled on the commercial site. This app only reports
+// the entitlement that the Dodo webhook wrote for the signed-in user.
+const STOREFRONT_ORIGIN =
+  process.env.NEXT_PUBLIC_STOREFRONT_URL || "https://bbot.fawzxenon.com";
+const STOREFRONT_HOST = STOREFRONT_ORIGIN.replace(/^https?:\/\//, "");
 
 // Navigation Tabs
 type Tab = "overview" | "factory" | "design" | "logs" | "leads" | "settings" | "account";
@@ -184,8 +190,6 @@ export default function Dashboard() {
   }>({ status: 'active', current_period_end: null });
   const [billingHistory, setBillingHistory] = useState<{ created_at: string; amount: number | string; currency?: string; status: string }[]>([]);
   const [loadingSubscription, setLoadingSubscription] = useState(false);
-  const [checkoutLoading, setCheckoutLoading] = useState(false);
-  const [billingCycleChoice, setBillingCycleChoice] = useState<"monthly" | "annual">("monthly");
   const [loading, setLoading] = useState(true);
   const [fullName, setFullName] = useState("");
   const [profileLoading, setProfileLoading] = useState(false);
@@ -751,36 +755,6 @@ export default function Dashboard() {
       setCreateBotError(msg);
     } finally {
       setCreatingBot(false);
-    }
-  };
-
-  // Handle Checkout
-  const handleCheckout = async (planTier: string, billingCycle: string) => {
-    if (!user?.email) return;
-    setCheckoutLoading(true);
-    try {
-      const res = await fetch("/api/payments/checkout", {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({
-          planTier,
-          billingCycle,
-          userEmail: user.email,
-        }),
-      });
-      const data = await res.json();
-      if (!res.ok || data.error) {
-        alert(data.error || "Failed to start checkout");
-        return;
-      }
-      if (data.url) {
-        window.location.href = data.url;
-      }
-    } catch (err: unknown) {
-      const msg = err instanceof Error ? err.message : "Checkout failed";
-      alert(msg);
-    } finally {
-      setCheckoutLoading(false);
     }
   };
 
@@ -3263,6 +3237,8 @@ export default function Dashboard() {
                           {subscriptionInfo.status === "active" ? "Active" :
                            subscriptionInfo.status === "paused" ? "Payment on hold" :
                            subscriptionInfo.status === "cancelled" ? "Cancels at period end" :
+                           subscriptionInfo.status === "expired" ? "Ended" :
+                           subscriptionInfo.status === "failed" ? "Payment failed" :
                            subscriptionInfo.status}
                         </p>
                       </div>
@@ -3274,82 +3250,21 @@ export default function Dashboard() {
                     )}
                   </div>
 
-                  {/* Plan cards */}
-                  <div className="space-y-3">
-                    <div className="flex flex-wrap items-center justify-between gap-2">
-                      <p className="text-xs font-semibold text-gray-500 dark:text-gray-400 uppercase tracking-wide">Available Plans</p>
-                      <div className="flex rounded-lg border border-gray-200 dark:border-gray-800 p-0.5">
-                        {(["monthly", "annual"] as const).map((choice) => (
-                          <button
-                            key={choice}
-                            onClick={() => setBillingCycleChoice(choice)}
-                            className={`px-3 py-1 rounded-md text-xs font-semibold capitalize transition ${
-                              billingCycleChoice === choice
-                                ? "bg-indigo-600 text-white"
-                                : "text-gray-500 dark:text-gray-400 hover:text-gray-900 dark:hover:text-white"
-                            }`}
-                          >
-                            {choice}
-                          </button>
-                        ))}
-                      </div>
-                    </div>
-                    <div className="grid grid-cols-1 md:grid-cols-2 xl:grid-cols-4 gap-3">
-                      {([
-                        { tier: "try_it", name: "Try It" },
-                        { tier: "ascent", name: "Ascent" },
-                        { tier: "starter", name: "Starter" },
-                        { tier: "apex", name: "Apex" },
-                      ] as { tier: PurchasablePlanTier; name: string }[]).map(({ tier, name }) => {
-                        const limits = PLAN_CONFIGS[tier];
-                        const pricing = PLAN_PRICING[tier];
-                        const perMonth = billingCycleChoice === "annual" ? pricing.annualPerMonth : pricing.monthly;
-                        const isCurrent = userPlan === tier;
-                        const isDowngrade = planTierRank(tier) < planTierRank(userPlan);
-                        return (
-                          <div
-                            key={tier}
-                            className={`p-4 rounded-xl border ${
-                              isCurrent
-                                ? "border-indigo-500/50 bg-indigo-500/5"
-                                : "border-gray-100 dark:border-gray-800 bg-gray-50/50 dark:bg-[#0b0b0b]"
-                            }`}
-                          >
-                            <p className="text-sm font-bold text-gray-900 dark:text-white">{name}</p>
-                            <p className="text-xs text-gray-500 dark:text-gray-400 mt-1">
-                              {limits.maxBots} bots · {limits.maxPages.toLocaleString()} pages · {limits.maxMessages.toLocaleString()} msgs/mo
-                            </p>
-                            <div className="mt-3">
-                              <span className="text-lg font-bold text-gray-900 dark:text-white">${perMonth % 1 === 0 ? perMonth : perMonth.toFixed(2)}</span>
-                              <span className="text-xs text-gray-500 dark:text-gray-400">/mo</span>
-                            </div>
-                            <p className="text-[11px] text-gray-500 dark:text-gray-400 mt-1">
-                              {billingCycleChoice === "annual"
-                                ? `$${pricing.annualTotal} billed once a year`
-                                : "Billed monthly"}
-                            </p>
-                            <button
-                              onClick={() => handleCheckout(tier, billingCycleChoice)}
-                              disabled={isCurrent || isDowngrade || checkoutLoading}
-                              className={`mt-3 w-full py-2 rounded-lg text-xs font-semibold transition ${
-                                isCurrent || isDowngrade
-                                  ? "bg-gray-200 dark:bg-gray-800 text-gray-400 cursor-not-allowed"
-                                  : "bg-indigo-600 hover:bg-indigo-700 text-white"
-                              }`}
-                            >
-                              {isCurrent
-                                ? "Current Plan"
-                                : isDowngrade
-                                  ? "Contact support"
-                                  : checkoutLoading
-                                    ? "Loading..."
-                                    : "Choose"}
-                            </button>
-                          </div>
-                        );
-                      })}
-                    </div>
-                    <p className="text-[11px] text-gray-400 dark:text-gray-500">
+                  {/* Plans are sold on the commercial site; this app only reports what was bought. */}
+                  <div className="p-4 rounded-xl border border-gray-100 dark:border-gray-800 bg-gray-50/50 dark:bg-[#0b0b0b]">
+                    <p className="text-xs font-semibold text-gray-500 dark:text-gray-400 uppercase tracking-wide">Plans &amp; Upgrades</p>
+                    <p className="text-sm text-gray-600 dark:text-gray-300 mt-2 leading-relaxed">
+                      Choose or change a plan on {STOREFRONT_HOST}. What you see here is the plan your payment actually bought, read from the payment provider’s confirmation.
+                    </p>
+                    <a
+                      href={`${STOREFRONT_ORIGIN}/#pricing`}
+                      target="_blank"
+                      rel="noopener noreferrer"
+                      className="mt-3 inline-block text-xs font-semibold text-indigo-600 dark:text-indigo-400 hover:underline"
+                    >
+                      See plans and prices
+                    </a>
+                    <p className="text-[11px] text-gray-400 dark:text-gray-500 mt-3">
                       Prices in USD. Changing to a lower plan is handled by support so you are not billed for two subscriptions at once.
                     </p>
                   </div>

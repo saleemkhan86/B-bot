@@ -8,6 +8,15 @@ import assert from 'node:assert/strict';
 import { formatMinorAmount, buildEventId, isUniqueViolation } from '../src/utils/billing/format.ts';
 import { isSubscriptionEntitled, findEntitledPlan } from '../src/utils/billing/entitlements.ts';
 import {
+  appOriginFromEnv,
+  bearerTokenFrom,
+  buildReturnUrl,
+  corsHeadersFor,
+  normalizeOrigin,
+  parseCheckoutRequest,
+  storefrontOriginFromEnv,
+} from '../src/utils/billing/checkout-config.ts';
+import {
   getPlanConfig,
   isPaidPlan,
   planTierRank,
@@ -212,4 +221,112 @@ test('limits rise with price and free stays the smallest tier', () => {
     assert.ok(higher.maxPages > lower.maxPages, `${order[i]} pages must exceed ${order[i - 1]}`);
     assert.ok(higher.maxBots >= lower.maxBots, `${order[i]} bots must be >= ${order[i - 1]}`);
   }
+});
+
+// ── 7. Checkout request validation and return target ───────────────────────
+
+const APP = 'https://app.bbot.fawzxenon.com';
+const SHOP = 'https://bbot.fawzxenon.com';
+
+test('monthly and annual resolve to different Dodo products', () => {
+  process.env.DODO_PRODUCT_ID_STARTER_MONTHLY = 'prod_starter_monthly';
+  process.env.DODO_PRODUCT_ID_STARTER_ANNUAL = 'prod_starter_annual';
+
+  const monthly = parseCheckoutRequest({ planTier: 'starter', billingCycle: 'monthly' });
+  const annual = parseCheckoutRequest({ planTier: 'starter', billingCycle: 'annual' });
+  assert.ok(monthly.ok && annual.ok);
+  assert.equal(getDodoProductId(monthly.tier, monthly.cycle), 'prod_starter_monthly');
+  assert.equal(getDodoProductId(annual.tier, annual.cycle), 'prod_starter_annual');
+  // Annual must fall back to a 12x charge, not silently become another monthly term.
+  assert.notEqual(monthly.cycle, annual.cycle);
+});
+
+test('every non-purchasable or malformed plan is rejected before any Dodo call', () => {
+  const bad: unknown[] = [
+    { planTier: 'free', billingCycle: 'monthly' },
+    { planTier: 'pro', billingCycle: 'monthly' },
+    { planTier: '../etc/passwd', billingCycle: 'monthly' },
+    { planTier: 'starter' },
+    { planTier: 42, billingCycle: 'monthly' },
+    { planTier: null, billingCycle: null },
+    {},
+    null,
+    'starter',
+    [],
+  ];
+  for (const body of bad) {
+    const result = parseCheckoutRequest(body);
+    assert.equal(result.ok, false, `must reject ${JSON.stringify(body)}`);
+    if (!result.ok) assert.equal(result.status, 400);
+  }
+});
+
+test('an unrecognized billing cycle is refused, not defaulted to monthly', () => {
+  const result = parseCheckoutRequest({ planTier: 'apex', billingCycle: 'yearly' });
+  assert.ok(!result.ok);
+  if (!result.ok) assert.equal(result.error, 'Invalid billing cycle');
+});
+
+test('only the exact storefront client selects the storefront return URL', () => {
+  for (const client of ['storefront', ' STOREFRONT', 'dashboard', undefined, 42]) {
+    const result = parseCheckoutRequest({
+      planTier: 'try_it',
+      billingCycle: 'monthly',
+      client,
+    });
+    assert.ok(result.ok);
+    if (result.ok) {
+      assert.equal(result.client, client === 'storefront' ? 'storefront' : 'dashboard');
+    }
+  }
+});
+
+test('the return URL is built from configuration, never from request data', () => {
+  assert.equal(
+    buildReturnUrl('storefront', APP, SHOP, 'try_it', 'monthly'),
+    `${SHOP}/?billing=success&plan=try_it&cycle=monthly`
+  );
+  assert.equal(buildReturnUrl('dashboard', APP, SHOP, 'apex', 'annual'), `${APP}/?billing=success`);
+  // A request cannot steer the buyer to another site.
+  assert.ok(!buildReturnUrl('dashboard', APP, SHOP, 'evil.example', 'x').includes('evil.example'));
+});
+
+test('configured origins must be https URLs or the hardcoded fallback wins', () => {
+  assert.equal(normalizeOrigin('http://bbot.fawzxenon.com', SHOP), SHOP);
+  assert.equal(normalizeOrigin('javascript:alert(1)', SHOP), SHOP);
+  assert.equal(normalizeOrigin('not a url', SHOP), SHOP);
+  assert.equal(normalizeOrigin(`${SHOP}/pricing?cycle=yearly#x`, SHOP), SHOP);
+  assert.equal(appOriginFromEnv({ NEXT_PUBLIC_APP_URL: 'https://app.example.com:3000' }), 'https://app.example.com:3000');
+  assert.equal(storefrontOriginFromEnv({}), SHOP);
+});
+
+test('CORS is granted only to the commercial site', () => {
+  const granted = corsHeadersFor(SHOP, SHOP);
+  assert.equal(granted['Access-Control-Allow-Origin'], SHOP);
+  assert.match(granted['Access-Control-Allow-Headers'], /Authorization/);
+  assert.deepEqual(corsHeadersFor('https://evil.example', SHOP), {});
+  assert.deepEqual(corsHeadersFor('https://bbot.fawzxenon.com.evil.example', SHOP), {});
+  assert.deepEqual(corsHeadersFor(null, SHOP), {});
+  // The Vite dev server is only allowed outside production.
+  assert.ok(corsHeadersFor('http://localhost:5173', SHOP, true)['Access-Control-Allow-Origin']);
+  assert.deepEqual(corsHeadersFor('http://localhost:5173', SHOP, false), {});
+});
+
+test('a bearer token is only accepted from a well-formed Authorization header', () => {
+  const req = (authorization: string | null) => ({
+    headers: { get: (name: string) => (name.toLowerCase() === 'authorization' ? authorization : null) },
+  });
+  assert.equal(bearerTokenFrom(req('Bearer jwt.value')), 'jwt.value');
+  assert.equal(bearerTokenFrom(req('bearer jwt.value')), 'jwt.value');
+  assert.equal(bearerTokenFrom(req('Token jwt.value')), null);
+  assert.equal(bearerTokenFrom(req('Bearer')), null);
+  assert.equal(bearerTokenFrom(req('Bearer    ')), null);
+  assert.equal(bearerTokenFrom(req(null)), null);
+});
+
+test('http is accepted only for localhost origins', () => {
+  assert.equal(normalizeOrigin('http://localhost:5173', SHOP), 'http://localhost:5173');
+  assert.equal(normalizeOrigin('http://127.0.0.1:3000', SHOP), 'http://127.0.0.1:3000');
+  assert.equal(normalizeOrigin('http://localhost.evil.example', SHOP), SHOP);
+  assert.equal(normalizeOrigin('https://localhost.evil.example', SHOP), 'https://localhost.evil.example');
 });

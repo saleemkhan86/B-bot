@@ -40,8 +40,26 @@ function resolvePlanTier(metadata: Record<string, string | number | boolean> | u
   return 'try_it';
 }
 
-export async function POST(req: Request) {
-  const rawBody = await req.text();
+// A downgrade must never cut off access that another, still-paid subscription
+// of the same customer owes them.
+async function hasOtherEntitledSubscription(
+  supabase: ReturnType<typeof makeAdminDb>,
+  userId: string,
+  subscriptionId: string,
+  nowIso: string
+): Promise<boolean> {
+  const { data: siblings, error: sibErr } = await supabase
+    .from('subscriptions')
+    .select('plan, status, current_period_end, created_at, updated_at')
+    .eq('user_id', userId)
+    .neq('subscription_id', subscriptionId);
+  if (sibErr) throw sibErr;
+  return (siblings || []).some((row) =>
+    isSubscriptionEntitled(row as { plan?: string | null; status?: string | null; current_period_end?: string | null }, nowIso)
+  );
+}
+
+export async function POST(req: Request) {  const rawBody = await req.text();
   const webhookKey = process.env.DODO_PAYMENTS_WEBHOOK_KEY;
 
   if (!webhookKey) {
@@ -161,27 +179,27 @@ async function handleSubscriptionEvent(
     }
 
     case 'subscription.cancelled': {
-      // Dodo semantics (verified against the SDK Subscription type): a
-      // customer/merchant cancellation sets cancel_at_next_billing_date and the
-      // subscription object still carries next_billing_date = end of the paid
-      // period. Access persists until then, so we store status 'cancelled' and
-      // keep current_period_end — the entitlement layer
-      // (isSubscriptionEntitled) keeps the paid plan until that date and only
-      // then falls back to the free tier. Retention requires at least one
-      // recorded payment; without a period end we cannot honour it either, so
-      // treat the subscription as ended immediately.
+      // Dodo semantics (verified live with a completed Test Mode purchase): a
+      // customer/merchant cancellation sets cancel_at_next_billing_date and
+      // next_billing_date stays the end of the current period. Access persists
+      // until then, so we store status 'cancelled' and keep current_period_end —
+      // the entitlement layer (isSubscriptionEntitled) keeps the paid plan until
+      // that date and only then falls back to the free tier. Without a period
+      // end we cannot honour retention either, so treat it as ended immediately.
       if (!userId) return;
       const periodEndMs = data.next_billing_date ? Date.parse(data.next_billing_date) : NaN;
 
-      // Retention is only owed for time the customer actually paid for. During a
-      // free trial nothing has been charged yet, and Dodo's next_billing_date on
-      // a trial subscription is not guaranteed to be the trial end — honouring
-      // it blindly would hand a day-1 cancellation a full free period.
+      // Retention is owed only for time the customer was actually charged for.
+      // A trial does produce a recorded payment — of amount 0 — and during a
+      // trial next_billing_date is the trial end, so without the amount filter a
+      // day-1 cancellation would keep the plan for the whole free week that
+      // Dodo will never charge for. Owner decision 2026-10-11: cut it at once.
       const { count: paidCount, error: paidErr } = await supabase
         .from('billing_history')
         .select('id', { count: 'exact', head: true })
         .eq('subscription_id', subscriptionId)
-        .eq('status', 'paid');
+        .eq('status', 'paid')
+        .gt('amount', 0);
       if (paidErr) throw paidErr;
 
       const retainUntilEnd =
@@ -190,20 +208,34 @@ async function handleSubscriptionEvent(
         !Number.isNaN(periodEndMs) &&
         periodEndMs > Date.now();
 
+      const endedImmediately = !retainUntilEnd;
+
       const { error } = await supabase
         .from('subscriptions')
         .upsert(
-          { ...upsertRow, status: 'cancelled' },
+          {
+            ...upsertRow,
+            // 'cancelled' stays entitled until current_period_end (plus a day of
+            // clock-skew grace in isSubscriptionEntitled), which is right for a
+            // paid period and wrong for a trial that was never charged. 'expired'
+            // is the schema's "access truly ended" state, so an unearned
+            // cancellation lands there instead of merely clearing users.plan.
+            status: endedImmediately ? 'expired' : 'cancelled',
+            current_period_end: endedImmediately ? nowIso : upsertRow.current_period_end
+          },
           { onConflict: 'subscription_id' }
         );
       if (error) throw error;
 
-      if (!retainUntilEnd && userId) {
-        const { error: userErr } = await supabase
-          .from('users')
-          .update({ plan: 'free' })
-          .eq('id', userId);
-        if (userErr) throw userErr;
+      if (endedImmediately) {
+        const otherEntitled = await hasOtherEntitledSubscription(supabase, userId, subscriptionId, nowIso);
+        if (!otherEntitled) {
+          const { error: userErr } = await supabase
+            .from('users')
+            .update({ plan: 'free' })
+            .eq('id', userId);
+          if (userErr) throw userErr;
+        }
       }
       return;
     }
@@ -236,16 +268,7 @@ async function handleSubscriptionEvent(
 
       // Downgrade only if no other subscription for this user is still entitled
       // (e.g. user holds a second, active plan).
-      const { data: siblings, error: sibErr } = await supabase
-        .from('subscriptions')
-        .select('plan, status, current_period_end, created_at, updated_at')
-        .eq('user_id', userId)
-        .neq('subscription_id', subscriptionId);
-      if (sibErr) throw sibErr;
-
-      const stillEntitled = (siblings || []).some((row) =>
-        isSubscriptionEntitled(row as { plan?: string | null; status?: string | null; current_period_end?: string | null }, nowIso)
-      );
+      const stillEntitled = await hasOtherEntitledSubscription(supabase, userId, subscriptionId, nowIso);
 
       if (!stillEntitled) {
         const { error: userErr } = await supabase

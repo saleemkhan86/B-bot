@@ -1,11 +1,16 @@
 import { NextResponse } from 'next/server';
 import DodoPayments from 'dodopayments';
-import { createClient } from '@/utils/supabase/server';
-import { isValidPlanTier, getDodoProductId, isPaidPlan, PLAN_TRIAL_DAYS, type PlanTier, type BillingCycle, type PurchasablePlanTier } from '@/config/plans';
+import { resolveRequestUser } from '@/utils/billing/api-auth';
+import {
+  appOriginFromEnv,
+  buildReturnUrl,
+  corsHeadersFor,
+  parseCheckoutRequest,
+  storefrontOriginFromEnv,
+} from '@/utils/billing/checkout-config';
+import { getDodoProductId, PLAN_TRIAL_DAYS, type PurchasablePlanTier } from '@/config/plans';
 
 export const dynamic = 'force-dynamic';
-
-const FALLBACK_APP_ORIGIN = 'https://app.bbot.fawzxenon.com';
 
 // DODO_MODE is the explicit switch for rehearsals: Test Mode checkout can be
 // exercised from a production build without pointing at live products.
@@ -16,53 +21,69 @@ function dodoEnvironment(): 'live_mode' | 'test_mode' {
   return process.env.NODE_ENV === 'production' ? 'live_mode' : 'test_mode';
 }
 
-function appOrigin(): string {
-  const configured = process.env.NEXT_PUBLIC_APP_URL || FALLBACK_APP_ORIGIN;
-  // Never build a return_url from request data — it would be an open redirect
-  // handed straight to Dodo.
-  try {
-    return new URL(configured).origin;
-  } catch {
-    return FALLBACK_APP_ORIGIN;
-  }
+function cors(req: Request) {
+  return corsHeadersFor(
+    req.headers.get('origin'),
+    storefrontOriginFromEnv(),
+    process.env.NODE_ENV !== 'production'
+  );
+}
+
+export async function OPTIONS(req: Request) {
+  return new NextResponse(null, { status: 204, headers: cors(req) });
 }
 
 export async function POST(req: Request) {
+  const headers = cors(req);
   try {
-    const supabase = await createClient();
-    const { data: { user } } = await supabase.auth.getUser();
+    // Cookie session for the dashboard, bearer token for the commercial site.
+    // Either way the identity comes from Supabase, not from the request body.
+    const user = await resolveRequestUser(req);
     if (!user) {
-      return NextResponse.json({ error: 'Unauthorized' }, { status: 401 });
+      return NextResponse.json({ error: 'Unauthorized' }, { status: 401, headers });
     }
 
-    const body = await req.json();
-    const { planTier, billingCycle, userEmail } = body as {
-      planTier?: string;
-      billingCycle?: string;
-      userEmail?: string;
-    };
-
-    if (!planTier || !isValidPlanTier(planTier)) {
-      return NextResponse.json({ error: 'Invalid plan tier' }, { status: 400 });
+    let body: unknown;
+    try {
+      body = await req.json();
+    } catch {
+      return NextResponse.json({ error: 'Invalid plan tier' }, { status: 400, headers });
     }
 
-    if (!isPaidPlan(planTier)) {
-      return NextResponse.json({ error: 'Cannot checkout a free plan' }, { status: 400 });
+    const request = parseCheckoutRequest(body);
+    if (!request.ok) {
+      return NextResponse.json({ error: request.error }, { status: request.status, headers });
     }
+    const { tier, cycle, client } = request;
 
-    const cycle: BillingCycle = billingCycle === 'annual' ? 'annual' : 'monthly';
-    const tier = planTier as PlanTier;
+    // The Dodo customer email must come from the verified session, never from
+    // the request body: trusting it lets a signed-in user bill and send
+    // receipts to an address they do not own.
+    const customerEmail = user.email;
+    if (!customerEmail) {
+      console.error('[CHECKOUT] Authenticated user has no email on file:', user.id);
+      return NextResponse.json(
+        { error: 'Your account has no email address. Please contact support.' },
+        { status: 409, headers }
+      );
+    }
 
     const productId = getDodoProductId(tier, cycle);
     if (!productId) {
       console.error(`[CHECKOUT] No Dodo product ID configured for ${tier}/${cycle}`);
-      return NextResponse.json({ error: 'This plan is not available for purchase' }, { status: 503 });
+      return NextResponse.json(
+        { error: 'This plan is not available for purchase' },
+        { status: 503, headers }
+      );
     }
 
     const apiKey = process.env.DODO_PAYMENTS_API_KEY;
     if (!apiKey) {
       console.error('[CHECKOUT] DODO_PAYMENTS_API_KEY not configured');
-      return NextResponse.json({ error: 'Payments are not configured. Please contact support.' }, { status: 503 });
+      return NextResponse.json(
+        { error: 'Payments are not configured. Please contact support.' },
+        { status: 503, headers }
+      );
     }
 
     const dodo = new DodoPayments({
@@ -79,8 +100,8 @@ export async function POST(req: Request) {
         zipcode: '10001',
       },
       customer: {
-        email: userEmail || '',
-        name: userEmail ? userEmail.split('@')[0] : 'Customer',
+        email: customerEmail,
+        name: customerEmail.split('@')[0],
       },
       product_id: productId,
       quantity: 1,
@@ -92,7 +113,16 @@ export async function POST(req: Request) {
       // is why checkout previously handed back a subscription id where a URL
       // was expected and the customer went nowhere.
       payment_link: true,
-      return_url: `${appOrigin()}/?billing=success`,
+      // The commercial site owns the buying journey, so a purchase started
+      // there returns there. Both origins come from configuration, never from
+      // the request body.
+      return_url: buildReturnUrl(
+        client,
+        appOriginFromEnv(),
+        storefrontOriginFromEnv(),
+        tier,
+        cycle
+      ),
       metadata: {
         user_id: user.id,
         plan_tier: tier,
@@ -104,14 +134,22 @@ export async function POST(req: Request) {
       console.error('[CHECKOUT] Dodo created a subscription without a payment link:', response.subscription_id);
       return NextResponse.json(
         { error: 'We could not start the checkout. Please try again or contact support.' },
-        { status: 502 }
+        { status: 502, headers }
       );
     }
 
-    return NextResponse.json({ url: response.payment_link, subscriptionId: response.subscription_id });
+    return NextResponse.json(
+      { url: response.payment_link, subscriptionId: response.subscription_id },
+      { headers }
+    );
   } catch (err: unknown) {
     const msg = err instanceof Error ? err.message : String(err);
     console.error('[CHECKOUT_ERROR]:', msg);
-    return NextResponse.json({ error: msg }, { status: 500 });
+    // Upstream text (e.g. Dodo's "401 Unauthorized") stays in the logs; the
+    // customer only ever sees a generic retry message.
+    return NextResponse.json(
+      { error: 'We could not start the checkout. Please try again or contact support.' },
+      { status: 502, headers }
+    );
   }
 }
