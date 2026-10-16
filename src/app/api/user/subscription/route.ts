@@ -101,6 +101,31 @@ export async function GET(req: Request) {
       currentPeriodEnd = null;
     }
 
+    // Payment confirmed by the webhook but not yet activated for this
+    // account. Shown whenever nothing is entitled, whether or not older
+    // subscription rows exist — the storefront uses it to tell "activation
+    // pending" apart from "payment pending". Only plan/cycle are exposed;
+    // never the attempt id, token, or subscription id.
+    let pendingClaim: { plan: string; cycle: string } | null = null;
+    if (!entitledRow) {
+      const { data: pendingAttempts } = await supabaseAdmin
+        .from('checkout_attempts')
+        .select('plan_tier, billing_cycle')
+        .eq('customer_email', user.email?.toLowerCase() || '')
+        .eq('status', 'paid')
+        .not('subscription_id', 'is', null)
+        .gt('expires_at', nowIso)
+        .order('created_at', { ascending: false })
+        .limit(1);
+
+      if (pendingAttempts && pendingAttempts.length > 0) {
+        pendingClaim = {
+          plan: pendingAttempts[0].plan_tier,
+          cycle: pendingAttempts[0].billing_cycle,
+        };
+      }
+    }
+
     return NextResponse.json(
       {
         subscription: {
@@ -108,6 +133,7 @@ export async function GET(req: Request) {
           status,
           current_period_end: currentPeriodEnd,
         },
+        ...(pendingClaim ? { pendingClaim } : {}),
         billingHistory: history || [],
       },
       { headers }

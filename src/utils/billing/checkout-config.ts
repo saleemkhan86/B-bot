@@ -101,24 +101,51 @@ export function parseCheckoutRequest(body: unknown): CheckoutRequest {
 }
 
 /**
- * The URL Dodo sends the buyer back to. It carries the intent only so the site
- * can say what was being bought; entitlement never comes from this redirect, it
- * comes from the webhook-written subscription row.
+ * The URL Dodo sends the buyer back to after a successful checkout.
+ * It carries the claim token so the frontend can associate the return
+ * with the specific checkout attempt; entitlement never comes from this
+ * redirect — it comes from the webhook-written subscription row.
  */
 export function buildReturnUrl(
   client: CheckoutClient,
   appOrigin: string,
   storefrontOrigin: string,
   planTier?: string,
-  cycle?: string
+  cycle?: string,
+  claimToken?: string
 ): string {
   if (client === 'storefront') {
     const params = new URLSearchParams({ billing: 'success' });
     if (planTier) params.set('plan', planTier);
     if (cycle) params.set('cycle', cycle);
+    if (claimToken) params.set('claim', claimToken);
     return `${storefrontOrigin}/?${params.toString()}`;
   }
-  return `${appOrigin}/?billing=success`;
+  const params = new URLSearchParams({ billing: 'success' });
+  if (claimToken) params.set('claim', claimToken);
+  const qs = params.toString();
+  return `${appOrigin}/${qs ? `?${qs}` : ''}`;
+}
+
+/**
+ * The URL Dodo sends the buyer back to if they cancel or abandon checkout.
+ * Includes the claim token so the frontend can show a pending status and
+ * let the customer recheck without starting a new purchase.
+ */
+export function buildCancelUrl(
+  client: CheckoutClient,
+  appOrigin: string,
+  storefrontOrigin: string,
+  claimToken?: string
+): string {
+  if (client === 'storefront') {
+    const params = new URLSearchParams({ billing: 'canceled' });
+    if (claimToken) params.set('claim', claimToken);
+    return `${storefrontOrigin}/?${params.toString()}`;
+  }
+  const params = new URLSearchParams({ billing: 'canceled' });
+  if (claimToken) params.set('claim', claimToken);
+  return `${appOrigin}/?${params.toString()}`;
 }
 
 /**
@@ -144,6 +171,25 @@ export function corsHeadersFor(
     'Access-Control-Max-Age': '600',
     Vary: 'Origin',
   };
+}
+
+/**
+ * Validate a customer-supplied email for checkout.
+ *
+ * In the checkout-first flow the customer is not yet authenticated, so the
+ * email comes from the request body. It is used as the Dodo customer email
+ * (for receipts) and later matched against the Google sign-in email during
+ * the claim step. A malformed address would break both.
+ */
+export function parseCustomerEmail(body: unknown): { ok: true; email: string } | { ok: false; status: number; error: string } {
+  if (typeof body !== 'object' || body === null) {
+    return { ok: false, status: 400, error: 'Email is required' };
+  }
+  const email = (body as { customerEmail?: unknown }).customerEmail;
+  if (typeof email !== 'string' || !email.includes('@') || email.length > 254 || email.length < 3) {
+    return { ok: false, status: 400, error: 'A valid email is required' };
+  }
+  return { ok: true, email: email.trim().toLowerCase() };
 }
 
 /**

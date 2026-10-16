@@ -5,6 +5,7 @@ import type { Webhooks } from 'dodopayments/resources/webhooks/webhooks';
 import { isPaidPlan, getPlanTierByProductId, type PlanTier } from '@/config/plans';
 import { buildEventId, isUniqueViolation } from '@/utils/billing/format';
 import { isSubscriptionEntitled } from '@/utils/billing/entitlements';
+import { hashClaimToken } from '@/utils/billing/claim-token';
 
 export const dynamic = 'force-dynamic';
 
@@ -113,6 +114,53 @@ async function handlePaymentSucceeded(
   const { data } = event;
   const metadata = data.metadata || {};
   const userId = typeof metadata.user_id === 'string' ? metadata.user_id : null;
+  const attemptId = typeof metadata.attempt_id === 'string' ? metadata.attempt_id : null;
+  const claimToken = typeof metadata.claim_token === 'string' ? metadata.claim_token : null;
+
+  // Checkout-first flow: no user_id yet, but we have attempt_id or claim_token.
+  // billing_history needs an owner, so record the payment facts on the
+  // attempt itself; claim/recover write the history row at activation.
+  if (!userId && (attemptId || claimToken)) {
+    const { data: attempt, error: attemptErr } = await supabase
+      .from('checkout_attempts')
+      .select('id')
+      .eq('id', attemptId || '')
+      .maybeSingle();
+    if (attemptErr) throw attemptErr;
+    if (!attempt && claimToken) {
+      const { data: legacyAttempt, error: legacyErr } = await supabase
+        .from('checkout_attempts')
+        .select('id')
+        .eq('claim_token_hash', hashClaimToken(claimToken))
+        .maybeSingle();
+      if (legacyErr) throw legacyErr;
+      if (!legacyAttempt) return;
+      const { error: recordErr } = await supabase
+        .from('checkout_attempts')
+        .update({
+          payment_amount: data.total_amount ?? 0,
+          payment_currency: (data.currency || 'usd').toLowerCase(),
+          payment_id: data.payment_id || null,
+        })
+        .eq('id', legacyAttempt.id)
+        .is('payment_id', null);
+      if (recordErr) throw recordErr;
+      return;
+    }
+    if (!attempt) return;
+    const { error: recordErr } = await supabase
+      .from('checkout_attempts')
+      .update({
+        payment_amount: data.total_amount ?? 0,
+        payment_currency: (data.currency || 'usd').toLowerCase(),
+        payment_id: data.payment_id || null,
+      })
+      .eq('id', attempt.id)
+      .is('payment_id', null);
+    if (recordErr) throw recordErr;
+    return;
+  }
+
   if (!userId) return;
 
   // `total_amount` is already in the currency's minor unit (cents USD, yen JPY,
@@ -145,10 +193,64 @@ async function handleSubscriptionEvent(
   const { data } = event;
   const metadata = data.metadata || {};
   const userId = typeof metadata.user_id === 'string' ? metadata.user_id : null;
+  const attemptId = typeof metadata.attempt_id === 'string' ? metadata.attempt_id : null;
+  const claimToken = typeof metadata.claim_token === 'string' ? metadata.claim_token : null;
   const subscriptionId = data.subscription_id;
   const productId = data.product_id || '';
   const planTier = resolvePlanTier(metadata, productId);
   const nowIso = new Date().toISOString();
+
+  // Checkout-first flow: no user_id yet, but we have attempt_id or claim_token.
+  // Link the subscription_id to the checkout_attempt; the claim route will create the subscriptions row.
+  if (!userId && (attemptId || claimToken)) {
+    let attempt: { id: string; status: string; subscription_id: string | null } | null = null;
+    if (attemptId) {
+      const { data: found, error: attemptErr } = await supabase
+        .from('checkout_attempts')
+        .select('id, status, subscription_id')
+        .eq('id', attemptId)
+        .maybeSingle();
+      if (attemptErr) throw attemptErr;
+      attempt = found;
+    }
+    if (!attempt && claimToken) {
+      const { data: found, error: legacyErr } = await supabase
+        .from('checkout_attempts')
+        .select('id, status, subscription_id')
+        .eq('claim_token_hash', hashClaimToken(claimToken))
+        .maybeSingle();
+      if (legacyErr) throw legacyErr;
+      attempt = found;
+    }
+    if (!attempt) return;
+
+    if (event.type === 'subscription.active' || event.type === 'subscription.renewed' || event.type === 'subscription.plan_changed') {
+      // Only link when the attempt is still pending. A 'paid' attempt already
+      // has a subscription_id — overwriting it with a different one from a
+      // redelivered or unrelated event would orphan the original purchase.
+      if (attempt.status !== 'pending') return;
+
+      const { error } = await supabase
+        .from('checkout_attempts')
+        .update({
+          subscription_id: subscriptionId,
+          status: 'paid',
+          current_period_end: data.next_billing_date || null,
+          dodo_customer_id: typeof metadata.customer_id === 'string' ? metadata.customer_id : null,
+        })
+        .eq('id', attempt.id)
+        .eq('status', 'pending');
+      if (error) throw error;
+    } else if (event.type === 'subscription.cancelled' || event.type === 'subscription.expired' || event.type === 'subscription.failed') {
+      const { error } = await supabase
+        .from('checkout_attempts')
+        .update({ status: 'expired' })
+        .eq('id', attempt.id)
+        .in('status', ['pending', 'paid']);
+      if (error) throw error;
+    }
+    return;
+  }
 
   const upsertRow = {
     subscription_id: subscriptionId,
@@ -194,16 +296,30 @@ async function handleSubscriptionEvent(
       // trial next_billing_date is the trial end, so without the amount filter a
       // day-1 cancellation would keep the plan for the whole free week that
       // Dodo will never charge for. Owner decision 2026-10-11: cut it at once.
-      const { count: paidCount, error: paidErr } = await supabase
+      //
+      // However, if billing_history is missing entirely (e.g. payment facts not
+      // recorded due to a migration timing issue), we cannot distinguish a paid
+      // subscription from a trial. In that case, trust the subscription state
+      // from Dodo: if cancel_at_next_billing_date is true and next_billing_date
+      // is in the future, retain access. Only cut off immediately if we have
+      // explicit evidence of a pure trial (billing_history exists but all rows
+      // have amount = 0).
+      const { data: historyRows, error: histErr } = await supabase
         .from('billing_history')
-        .select('id', { count: 'exact', head: true })
+        .select('amount')
         .eq('subscription_id', subscriptionId)
-        .eq('status', 'paid')
-        .gt('amount', 0);
-      if (paidErr) throw paidErr;
+        .eq('status', 'paid');
+      if (histErr) throw histErr;
+
+      const hasHistory = (historyRows || []).length > 0;
+      const hasPaidRow = (historyRows || []).some((row) => (row.amount || 0) > 0);
+
+      // Retain if: (has history with paid rows) OR (no history at all — trust Dodo)
+      // Cut off if: has history but all rows are amount = 0 (pure trial)
+      const shouldRetain = !hasHistory || hasPaidRow;
 
       const retainUntilEnd =
-        (paidCount || 0) > 0 &&
+        shouldRetain &&
         data.cancel_at_next_billing_date === true &&
         !Number.isNaN(periodEndMs) &&
         periodEndMs > Date.now();

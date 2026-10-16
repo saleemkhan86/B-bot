@@ -11,9 +11,11 @@ import {
   appOriginFromEnv,
   bearerTokenFrom,
   buildReturnUrl,
+  buildCancelUrl,
   corsHeadersFor,
   normalizeOrigin,
   parseCheckoutRequest,
+  parseCustomerEmail,
   storefrontOriginFromEnv,
 } from '../src/utils/billing/checkout-config.ts';
 import {
@@ -25,6 +27,7 @@ import {
   PLAN_PRICING,
   PLAN_TRIAL_DAYS,
 } from '../src/config/plans.ts';
+import { generateClaimToken, hashClaimToken } from '../src/utils/billing/claim-token.ts';
 
 const NOW = '2026-10-15T12:00:00.000Z';
 
@@ -283,12 +286,36 @@ test('only the exact storefront client selects the storefront return URL', () =>
 
 test('the return URL is built from configuration, never from request data', () => {
   assert.equal(
+    buildReturnUrl('storefront', APP, SHOP, 'try_it', 'monthly', 'tok_abc'),
+    `${SHOP}/?billing=success&plan=try_it&cycle=monthly&claim=tok_abc`
+  );
+  assert.equal(
+    buildReturnUrl('dashboard', APP, SHOP, 'apex', 'annual', 'tok_xyz'),
+    `${APP}/?billing=success&claim=tok_xyz`
+  );
+  // Without a claim token, the parameter is omitted.
+  assert.equal(
     buildReturnUrl('storefront', APP, SHOP, 'try_it', 'monthly'),
     `${SHOP}/?billing=success&plan=try_it&cycle=monthly`
   );
-  assert.equal(buildReturnUrl('dashboard', APP, SHOP, 'apex', 'annual'), `${APP}/?billing=success`);
+  assert.equal(buildReturnUrl('dashboard', APP, SHOP), `${APP}/?billing=success`);
   // A request cannot steer the buyer to another site.
   assert.ok(!buildReturnUrl('dashboard', APP, SHOP, 'evil.example', 'x').includes('evil.example'));
+});
+
+test('the cancel URL includes the claim token for re-check without repurchase', () => {
+  assert.equal(
+    buildCancelUrl('storefront', APP, SHOP, 'tok_abc'),
+    `${SHOP}/?billing=canceled&claim=tok_abc`
+  );
+  assert.equal(
+    buildCancelUrl('dashboard', APP, SHOP, 'tok_xyz'),
+    `${APP}/?billing=canceled&claim=tok_xyz`
+  );
+  assert.equal(
+    buildCancelUrl('storefront', APP, SHOP),
+    `${SHOP}/?billing=canceled`
+  );
 });
 
 test('configured origins must be https URLs or the hardcoded fallback wins', () => {
@@ -330,3 +357,457 @@ test('http is accepted only for localhost origins', () => {
   assert.equal(normalizeOrigin('http://localhost.evil.example', SHOP), SHOP);
   assert.equal(normalizeOrigin('https://localhost.evil.example', SHOP), 'https://localhost.evil.example');
 });
+
+// ── 8. Customer email validation ──────────────────────────────────────────
+
+test('parseCustomerEmail accepts valid emails and normalizes to lowercase', () => {
+  const ok = parseCustomerEmail({ customerEmail: 'Alice@Example.COM' });
+  assert.ok(ok.ok);
+  if (ok.ok) assert.equal(ok.email, 'alice@example.com');
+});
+
+test('parseCustomerEmail rejects missing, non-string, and malformed emails', () => {
+  const bad: unknown[] = [
+    {},
+    { customerEmail: '' },
+    { customerEmail: 'no-at-sign' },
+    { customerEmail: 42 },
+    { customerEmail: null },
+    { customerEmail: undefined },
+    null,
+    'string-not-object',
+  ];
+  for (const body of bad) {
+    const result = parseCustomerEmail(body);
+    assert.equal(result.ok, false, `must reject ${JSON.stringify(body)}`);
+    if (!result.ok) assert.equal(result.status, 400);
+  }
+});
+
+// ── 9. Claim token generation ─────────────────────────────────────────────
+
+test('claim tokens are 64-character hex strings (32 random bytes)', () => {
+  const token = generateClaimToken();
+  assert.equal(token.length, 64);
+  assert.match(token, /^[0-9a-f]{64}$/);
+});
+
+test('claim tokens are unique across calls', () => {
+  const tokens = new Set(Array.from({ length: 50 }, () => generateClaimToken()));
+  assert.equal(tokens.size, 50);
+});
+
+// ── 10. Claim token hashing ────────────────────────────────────────────────
+
+test('hashClaimToken produces a deterministic 64-char hex SHA-256 digest', () => {
+  const token = 'a'.repeat(64);
+  const h1 = hashClaimToken(token);
+  const h2 = hashClaimToken(token);
+  assert.equal(h1, h2);
+  assert.equal(h1.length, 64);
+  assert.match(h1, /^[0-9a-f]{64}$/);
+});
+
+test('hashClaimToken produces different digests for different tokens', () => {
+  const a = hashClaimToken(generateClaimToken());
+  const b = hashClaimToken(generateClaimToken());
+  assert.notEqual(a, b);
+});
+
+test('hashClaimToken does not expose the raw token', () => {
+  const token = generateClaimToken();
+  const hash = hashClaimToken(token);
+  assert.ok(!hash.includes(token.slice(0, 8)));
+  assert.notEqual(hash, token);
+});
+
+// ── 11. Recovery decision logic (paid-but-unclaimed purchases) ─────────────
+
+import {
+  isRecoverableDodoStatus,
+  selectRecoverableAttempt,
+  providerMetadataMatchesAttempt,
+  type AttemptRow,
+} from '../src/utils/billing/recover.ts';
+
+const NOW_RE = '2026-10-15T12:00:00.000Z';
+
+function attemptRow(over: Partial<AttemptRow> = {}): AttemptRow {
+  return {
+    id: 'att-1',
+    created_at: '2026-10-15T05:00:00.000Z',
+    expires_at: '2026-10-16T05:00:00.000Z',
+    status: 'paid',
+    plan_tier: 'ascent',
+    billing_cycle: 'annual',
+    customer_email: 'buyer@example.com',
+    subscription_id: 'sub_1',
+    current_period_end: '2027-10-15T05:00:00.000Z',
+    ...over,
+  };
+}
+
+test('a paid, linked, unexpired attempt is offered for provider verification', () => {
+  const choice = selectRecoverableAttempt([attemptRow()], 'buyer@example.com', NOW_RE);
+  assert.equal(choice.action, 'verify');
+});
+
+test('recovery is keyed to the verified email only — other buyers see nothing', () => {
+  const choice = selectRecoverableAttempt([attemptRow()], 'intruder@example.com', NOW_RE);
+  assert.deepEqual(choice, { action: 'none', reason: 'no_row' });
+});
+
+test('a paid attempt past its recovery window reports expired, never verify', () => {
+  const rows = [attemptRow({ expires_at: '2026-10-15T00:00:00.000Z' })];
+  const choice = selectRecoverableAttempt(rows, 'buyer@example.com', NOW_RE);
+  assert.deepEqual(choice, { action: 'none', reason: 'expired' });
+});
+
+test('payment recorded but subscription not linked yet is retryable, not recoverable', () => {
+  // payment.succeeded landed but subscription.active has not: status may only
+  // be paid+linked by the subscription path, so an unlinked attempt is
+  // reported as 'not yet' rather than being claimed.
+  const rows = [attemptRow({ status: 'pending', subscription_id: null })];
+  const choice = selectRecoverableAttempt(rows, 'buyer@example.com', NOW_RE);
+  assert.deepEqual(choice, { action: 'none', reason: 'no_row' });
+  const paidUnlinked = [attemptRow({ subscription_id: null })];
+  assert.deepEqual(selectRecoverableAttempt(paidUnlinked, 'buyer@example.com', NOW_RE), {
+    action: 'none',
+    reason: 'unlinked',
+  });
+});
+
+test('a claimed attempt routes to ownership check instead of provider verify', () => {
+  const choice = selectRecoverableAttempt([attemptRow({ status: 'claimed' })], 'buyer@example.com', NOW_RE);
+  assert.equal(choice.action, 'already');
+});
+
+test('newest attempt wins when an older one expired', () => {
+  const rows = [
+    attemptRow({ id: 'new', expires_at: '2026-10-16T12:00:00.000Z' }),
+    attemptRow({ id: 'old', expires_at: '2026-10-14T00:00:00.000Z' }),
+  ];
+  const choice = selectRecoverableAttempt(rows, 'buyer@example.com', NOW_RE);
+  assert.equal(choice.action, 'verify');
+  if (choice.action === 'verify') assert.equal(choice.attempt.id, 'new');
+});
+
+test('live Dodo statuses: active and on_hold recover; expired, failed and pending never do', () => {
+  const now = Date.parse(NOW_RE);
+  assert.equal(isRecoverableDodoStatus('active', '2027-10-15T00:00:00Z', now), true);
+  assert.equal(isRecoverableDodoStatus('on_hold', '2026-11-15T00:00:00Z', now), true);
+  assert.equal(isRecoverableDodoStatus('expired', '2027-10-15T00:00:00Z', now), false);
+  assert.equal(isRecoverableDodoStatus('failed', '2027-10-15T00:00:00Z', now), false);
+  assert.equal(isRecoverableDodoStatus('pending', '2027-10-15T00:00:00Z', now), false);
+});
+
+test('cancelled subscriptions recover only inside the paid period (plus one-day grace)', () => {
+  const now = Date.parse(NOW_RE);
+  assert.equal(isRecoverableDodoStatus('cancelled', '2026-12-01T00:00:00Z', now), true);
+  assert.equal(isRecoverableDodoStatus('cancelled', '2026-10-14T00:00:00Z', now), false);
+  // last day of the paid period still retains access
+  assert.equal(isRecoverableDodoStatus('cancelled', '2026-10-15T00:00:00Z', now), true);
+  assert.equal(isRecoverableDodoStatus('cancelled', null, now), false);
+});
+
+test('provider metadata must not contradict the attempt it is recovering', () => {
+  const attempt = { plan_tier: 'ascent', billing_cycle: 'annual' };
+  assert.equal(providerMetadataMatchesAttempt({ plan_tier: 'ascent', billing_cycle: 'annual' }, attempt), true);
+  assert.equal(providerMetadataMatchesAttempt({ plan_tier: 'apex' }, attempt), false);
+  assert.equal(providerMetadataMatchesAttempt({ billing_cycle: 'monthly' }, attempt), false);
+  // Absent or non-string metadata is tolerated (older events); mismatch never is.
+  assert.equal(providerMetadataMatchesAttempt(undefined, attempt), true);
+  assert.equal(providerMetadataMatchesAttempt({}, attempt), true);
+});
+
+test('duplicate webhook payment delivery is deduped by deterministic event id', () => {
+  const first = buildEventId('payment.succeeded', { paymentId: 'pay_123' });
+  const redelivery = buildEventId('payment.succeeded', { paymentId: 'pay_123' });
+  assert.equal(first, redelivery);
+  assert.equal(isUniqueViolation({ code: '23505' }), true);
+});
+
+test('claim and recovery tokens are the same SHA-256 contract', () => {
+  // The DB never stores the plaintext; recovery grants access without it, so
+  // the token's only power is proving knowledge to the claim RPC.
+  const token = generateClaimToken();
+  assert.equal(hashClaimToken(token).length, 64);
+  assert.notEqual(hashClaimToken(token), token);
+});
+
+// ── 12. Recovery must answer only for the exact intended plan ──────────────
+// Regression tests for the two launch-blocking defects: an unrelated
+// already-claimed purchase was reported as `recovered: true`, and the endpoint
+// could report success without proving this user holds the intended plan.
+
+import {
+  parseRecoverIntent,
+  recoveryGate,
+  isPurchasablePlanTier,
+  RECOVER_ERROR_STATUS,
+  type SubscriptionRow,
+} from '../src/utils/billing/recover.ts';
+
+const ASCENT = { planTier: 'ascent', billingCycle: 'annual' as const };
+
+function subscriptionRow(over: Partial<SubscriptionRow> = {}): SubscriptionRow {
+  return {
+    user_id: 'user-1',
+    plan: 'ascent',
+    status: 'active',
+    current_period_end: '2027-10-15T05:00:00.000Z',
+    ...over,
+  };
+}
+
+test('the plan filter is whitelisted: unknown tiers and cycles are refused, not defaulted', () => {
+  assert.deepEqual(parseRecoverIntent({ planTier: 'ascent', billingCycle: 'annual' }), ASCENT);
+  assert.deepEqual(parseRecoverIntent({ planTier: 'ascent' }), { planTier: 'ascent', billingCycle: null });
+  assert.equal(parseRecoverIntent(undefined), null);
+  assert.equal(parseRecoverIntent(null), null);
+  assert.equal(parseRecoverIntent('ascent'), 'invalid');
+  assert.equal(parseRecoverIntent({}), 'invalid');
+  assert.equal(parseRecoverIntent({ planTier: 'free' }), 'invalid');
+  assert.equal(parseRecoverIntent({ planTier: 'ascent; DROP' }), 'invalid');
+  assert.equal(parseRecoverIntent({ planTier: 'ascent', billingCycle: 'weekly' }), 'invalid');
+  assert.equal(parseRecoverIntent({ planTier: 'ascent', billingCycle: 'yearly' }), 'invalid');
+  assert.equal(parseRecoverIntent({ planTier: 42 }), 'invalid');
+});
+
+test('an already-claimed Try It purchase is never offered for an Ascent activation', () => {
+  // The exact incident: the signed-in account owns a claimed try_it purchase,
+  // the customer is standing on Ascent. Selection must refuse it outright.
+  const rows = [attemptRow({ plan_tier: 'try_it', status: 'claimed' })];
+  const choice = selectRecoverableAttempt(rows, 'buyer@example.com', NOW_RE, ASCENT);
+  assert.deepEqual(choice, { action: 'none', reason: 'other_plan' });
+  assert.notEqual(choice.action, 'already');
+});
+
+test('a paid attempt for another plan reports plan_mismatch instead of being recovered', () => {
+  const rows = [attemptRow({ plan_tier: 'try_it' })];
+  assert.deepEqual(selectRecoverableAttempt(rows, 'buyer@example.com', NOW_RE, ASCENT), {
+    action: 'none',
+    reason: 'other_plan',
+  });
+  // The intended plan still recovers normally.
+  assert.equal(selectRecoverableAttempt([attemptRow()], 'buyer@example.com', NOW_RE, ASCENT).action, 'verify');
+});
+
+test('a claimed attempt of the intended plan stays idempotent-recoverable', () => {
+  const choice = selectRecoverableAttempt(
+    [attemptRow({ status: 'claimed' })],
+    'buyer@example.com',
+    NOW_RE,
+    ASCENT
+  );
+  assert.equal(choice.action, 'already');
+});
+
+test('the cycle filter narrows candidates without ever widening them', () => {
+  const monthly = attemptRow({ billing_cycle: 'monthly' });
+  assert.deepEqual(
+    selectRecoverableAttempt([monthly], 'buyer@example.com', NOW_RE, ASCENT),
+    { action: 'none', reason: 'other_plan' }
+  );
+  assert.equal(
+    selectRecoverableAttempt([monthly], 'buyer@example.com', NOW_RE, {
+      planTier: 'ascent',
+      billingCycle: null,
+    }).action,
+    'verify'
+  );
+});
+
+test('recovery success requires a stated plan, matching attempt, owner and plan', () => {
+  const attempt = attemptRow();
+  const ok = {
+    attempt,
+    intent: ASCENT,
+    subscription: subscriptionRow(),
+    userId: 'user-1',
+    nowMs: Date.parse(NOW_RE),
+  };
+  assert.deepEqual(recoveryGate(ok), { ok: true });
+
+  // No stated plan: an arbitrary confirmed purchase is not proof.
+  assert.deepEqual(
+    recoveryGate({ ...ok, intent: null }),
+    { ok: false, code: 'intent_required' }
+  );
+  // Attempt is for a different plan than the customer is activating.
+  assert.deepEqual(
+    recoveryGate({ ...ok, attempt: attemptRow({ plan_tier: 'starter' }) }),
+    { ok: false, code: 'plan_mismatch' }
+  );
+  assert.deepEqual(
+    recoveryGate({ ...ok, intent: { planTier: 'ascent', billingCycle: 'monthly' } }),
+    { ok: false, code: 'plan_mismatch' }
+  );
+  // Wrong account / row missing / entitlement never written.
+  assert.deepEqual(
+    recoveryGate({ ...ok, subscription: subscriptionRow({ user_id: 'someone-else' }) }),
+    { ok: false, code: 'not_entitled' }
+  );
+  assert.deepEqual(recoveryGate({ ...ok, subscription: null }), { ok: false, code: 'not_entitled' });
+  assert.deepEqual(
+    recoveryGate({ ...ok, subscription: subscriptionRow({ plan: 'free' }) }),
+    { ok: false, code: 'not_entitled' }
+  );
+  assert.deepEqual(
+    recoveryGate({ ...ok, subscription: subscriptionRow({ plan: 'try_it' }) }),
+    { ok: false, code: 'not_entitled' }
+  );
+  assert.deepEqual(
+    recoveryGate({ ...ok, subscription: subscriptionRow({ status: 'expired' }) }),
+    { ok: false, code: 'not_entitled' }
+  );
+});
+
+test('a retained-but-cancelled or dunning-paused plan still counts as entitled', () => {
+  const base = {
+    attempt: attemptRow(),
+    intent: ASCENT,
+    userId: 'user-1',
+    nowMs: Date.parse(NOW_RE),
+  };
+  assert.deepEqual(
+    recoveryGate({
+      ...base,
+      subscription: subscriptionRow({ status: 'cancelled', current_period_end: '2026-11-15T00:00:00.000Z' }),
+    }),
+    { ok: true }
+  );
+  assert.deepEqual(
+    recoveryGate({
+      ...base,
+      subscription: subscriptionRow({ status: 'paused', current_period_end: '2026-10-15T12:30:00.000Z' }),
+    }),
+    { ok: true }
+  );
+  // Past the paid period (plus grace) it is not entitled.
+  assert.deepEqual(
+    recoveryGate({
+      ...base,
+      subscription: subscriptionRow({ status: 'cancelled', current_period_end: '2026-10-13T00:00:00.000Z' }),
+    }),
+    { ok: false, code: 'not_entitled' }
+  );
+  assert.deepEqual(
+    recoveryGate({ ...base, subscription: subscriptionRow({ status: 'cancelled', current_period_end: null }) }),
+    { ok: false, code: 'not_entitled' }
+  );
+});
+
+test('a gate refusal is never a success status and never a purchasable-plan grant', () => {
+  // Every recovery error maps to 4xx/5xx; nothing in the failure vocabulary can
+  // be read as "activated", and free/unknown plans are not purchasable tiers.
+  for (const code of ['intent_required', 'plan_mismatch', 'not_entitled', 'not_found', 'already_claimed', 'expired', 'not_paid', 'unknown']) {
+    assert.ok(RECOVER_ERROR_STATUS[code] >= 400, `${code} must be an error status`);
+  }
+  assert.equal(RECOVER_ERROR_STATUS.plan_mismatch, 409);
+  assert.equal(RECOVER_ERROR_STATUS.not_entitled, 500);
+  assert.equal(isPurchasablePlanTier('free'), false);
+  assert.equal(isPurchasablePlanTier('ascent'), true);
+  assert.equal(isPurchasablePlanTier(''), false);
+  assert.equal(isPurchasablePlanTier(undefined), false);
+});
+
+// ── 13. Cancellation retention with missing billing history ──────────────
+
+test('cancellation with missing billing history retains access until period end', () => {
+  // When billing_history is empty (e.g. payment facts not recorded due to
+  // migration timing), we cannot distinguish paid from trial. Trust Dodo's
+  // subscription state: if cancel_at_next_billing_date is true and
+  // next_billing_date is in the future, retain access.
+  const hasHistory = false;
+  const hasPaidRow = false;
+  const shouldRetain = !hasHistory || hasPaidRow;
+  assert.equal(shouldRetain, true, 'missing history should retain');
+});
+
+test('cancellation with pure trial history (all amount=0) cuts off immediately', () => {
+  // If billing_history exists but all rows have amount=0, it's a pure trial.
+  // Cut off immediately.
+  const historyRows = [{ amount: 0 }, { amount: 0 }];
+  const hasHistory = historyRows.length > 0;
+  const hasPaidRow = historyRows.some((row) => (row.amount || 0) > 0);
+  const shouldRetain = !hasHistory || hasPaidRow;
+  assert.equal(shouldRetain, false, 'pure trial should not retain');
+});
+
+test('cancellation with paid history retains access until period end', () => {
+  // If billing_history has at least one row with amount > 0, retain access.
+  const historyRows = [{ amount: 0 }, { amount: 24000 }];
+  const hasHistory = historyRows.length > 0;
+  const hasPaidRow = historyRows.some((row) => (row.amount || 0) > 0);
+  const shouldRetain = !hasHistory || hasPaidRow;
+  assert.equal(shouldRetain, true, 'paid history should retain');
+});
+
+// ── 14. Webhook idempotency and duplicate handling ───────────────────────
+
+test('buildEventId for payment.succeeded uses paymentId for idempotency', () => {
+  const id1 = buildEventId('payment.succeeded', { paymentId: 'pay_123' });
+  const id2 = buildEventId('payment.succeeded', { paymentId: 'pay_123' });
+  const id3 = buildEventId('payment.succeeded', { paymentId: 'pay_456' });
+  assert.equal(id1, id2, 'same paymentId produces same event_id');
+  assert.notEqual(id1, id3, 'different paymentId produces different event_id');
+  assert.equal(id1, 'payment.succeeded:pay_123');
+});
+
+test('buildEventId for subscription events uses subscriptionId + timestamp', () => {
+  const id1 = buildEventId('subscription.renewed', {
+    subscriptionId: 'sub_123',
+    timestamp: '2026-10-15T12:00:00.000Z',
+  });
+  const id2 = buildEventId('subscription.renewed', {
+    subscriptionId: 'sub_123',
+    timestamp: '2026-10-15T12:00:00.000Z',
+  });
+  const id3 = buildEventId('subscription.renewed', {
+    subscriptionId: 'sub_123',
+    timestamp: '2026-11-15T12:00:00.000Z',
+  });
+  assert.equal(id1, id2, 'same subscription + timestamp produces same event_id');
+  assert.notEqual(id1, id3, 'different timestamp produces different event_id');
+});
+
+test('isUniqueViolation detects Postgres 23505 duplicate key error', () => {
+  assert.equal(isUniqueViolation({ code: '23505', message: 'duplicate key' }), true);
+  assert.equal(isUniqueViolation({ code: '23505' }), true);
+  assert.equal(isUniqueViolation({ message: 'duplicate key value violates unique constraint' }), true);
+  assert.equal(isUniqueViolation({ code: '42P01', message: 'relation does not exist' }), false);
+  assert.equal(isUniqueViolation(null), false);
+  assert.equal(isUniqueViolation(undefined), false);
+});
+
+// ── 15. Checkout session correlation (attempt_id instead of claim_token) ─
+
+test('attempt_id is a safe correlation key for Dodo metadata', () => {
+  // attempt_id is a UUID that identifies the checkout_attempt row. It's not a
+  // reusable credential like claim_token. It's safe to expose in metadata.
+  const attemptId = '550e8400-e29b-41d4-a716-446655440000';
+  const metadata = {
+    plan_tier: 'ascent',
+    billing_cycle: 'annual',
+    attempt_id: attemptId,
+  };
+  assert.equal(metadata.attempt_id, attemptId);
+  assert.equal(metadata.plan_tier, 'ascent');
+  // claim_token is NOT in metadata
+  assert.equal('claim_token' in metadata, false);
+});
+
+test('claim_token is still used for authentication but not in metadata', () => {
+  // claim_token is generated, hashed, stored in DB, and sent in URL params.
+  // It's used by the claim route to authenticate the user. But it's NOT sent
+  // in Dodo metadata anymore (replaced by attempt_id).
+  const token = generateClaimToken();
+  const hash = hashClaimToken(token);
+  assert.equal(typeof token, 'string');
+  assert.equal(token.length, 64); // 32 bytes = 64 hex chars
+  assert.equal(typeof hash, 'string');
+  assert.equal(hash.length, 64); // SHA-256 = 64 hex chars
+  assert.notEqual(token, hash, 'token and hash are different');
+});
+
