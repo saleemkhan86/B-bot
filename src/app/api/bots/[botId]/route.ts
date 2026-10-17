@@ -2,6 +2,8 @@ import { NextRequest, NextResponse } from 'next/server';
 import { createClient } from '@/utils/supabase/server';
 import { supabaseAdmin } from '@/utils/supabase/admin';
 import { resolveBotAccess } from '@/utils/access';
+import { isPaidPlan } from '@/config/plans';
+import { fetchUserPlanTier } from '@/utils/billing/entitlements';
 
 export const dynamic = 'force-dynamic';
 
@@ -49,6 +51,14 @@ export async function PATCH(req: NextRequest, { params }: RouteParams) {
     }
     if (access.role !== 'owner') {
       return NextResponse.json({ error: 'Only the workspace owner can change bot configuration.' }, { status: 403 });
+    }
+
+    const planTier = await fetchUserPlanTier(supabase, user.id, 'free');
+    if (!isPaidPlan(planTier)) {
+      return NextResponse.json(
+        { error: 'A paid subscription is required to modify bot configuration.' },
+        { status: 403 }
+      );
     }
 
     const body = await req.json();

@@ -1,7 +1,7 @@
 import { NextRequest, NextResponse } from 'next/server';
 import { createClient } from '@/utils/supabase/server';
 import { supabaseAdmin } from '@/utils/supabase/admin';
-import { getPlanConfig } from '@/config/plans';
+import { getPlanConfig, isPaidPlan } from '@/config/plans';
 import { getActiveMemberships } from '@/utils/access';
 import { fetchUserPlanTier } from '@/utils/billing/entitlements';
 
@@ -88,6 +88,14 @@ export async function POST(req: NextRequest) {
     }
 
     const planTier = await getUserPlanTier(supabase, user.id);
+
+    if (!isPaidPlan(planTier)) {
+      return NextResponse.json(
+        { error: 'A paid subscription is required to create bots.' },
+        { status: 403 }
+      );
+    }
+
     const planConfig = getPlanConfig(planTier);
 
     // Fetch existing bots count for user
