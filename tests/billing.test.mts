@@ -6,7 +6,7 @@ import { test } from 'node:test';
 import assert from 'node:assert/strict';
 
 import { formatMinorAmount, buildEventId, isUniqueViolation } from '../src/utils/billing/format.ts';
-import { isSubscriptionEntitled, findEntitledPlan } from '../src/utils/billing/entitlements.ts';
+import { isSubscriptionEntitled, findEntitledPlan, fetchUserPlanTier } from '../src/utils/billing/entitlements.ts';
 import {
   appOriginFromEnv,
   bearerTokenFrom,
@@ -23,6 +23,8 @@ import {
   isPaidPlan,
   planTierRank,
   getDodoProductId,
+  getPlanTierByProductId,
+  resolveSubscriptionPlan,
   PLAN_CONFIGS,
   PLAN_PRICING,
   PLAN_TRIAL_DAYS,
@@ -809,5 +811,184 @@ test('claim_token is still used for authentication but not in metadata', () => {
   assert.equal(typeof hash, 'string');
   assert.equal(hash.length, 64); // SHA-256 = 64 hex chars
   assert.notEqual(token, hash, 'token and hash are different');
+});
+
+// ── 16. fetchUserPlanTier: missing subscriptions table fails closed ────────
+// The dashboard redirect bug: when the subscriptions table does not exist yet,
+// fetchUserPlanTier must NOT throw (which forced every signed-in user off the
+// dashboard). Under the no-free-plan rule a missing billing table is an
+// un-provisioned schema state, not proof of entitlement, so it resolves to the
+// free tier (access denied) rather than trusting users.plan. Any other error
+// still fails closed by propagating.
+
+type MockDbOptions = {
+  subscriptionsError?: { code: string; message: string } | null;
+  subscriptionsRows?: Array<{ plan: string; status: string; current_period_end: string | null; created_at?: string }>;
+  userPlan?: string | null;
+  userError?: { code: string; message: string } | null;
+};
+
+function mockDb(opts: MockDbOptions = {}) {
+  const subscriptionsError = opts.subscriptionsError ?? null;
+  const subscriptionsRows = opts.subscriptionsRows ?? [];
+  const userPlan = opts.userPlan ?? 'free';
+  const userError = opts.userError ?? null;
+  return {
+    from(table: string) {
+      if (table === 'subscriptions') {
+        return {
+          select() {
+            return {
+              eq() {
+                return {
+                  order() {
+                    if (subscriptionsError) return { data: null, error: subscriptionsError };
+                    return { data: subscriptionsRows, error: null };
+                  },
+                };
+              },
+            };
+          },
+        };
+      }
+      if (table === 'users') {
+        return {
+          select() {
+            return {
+              eq() {
+                return {
+                  maybeSingle() {
+                    if (userError) return { data: null, error: userError };
+                    return { data: userPlan != null ? { plan: userPlan } : null, error: null };
+                  },
+                };
+              },
+            };
+          },
+        };
+      }
+      throw new Error(`mockDb: unexpected table ${table}`);
+    },
+  };
+}
+
+test('missing subscriptions table (PGRST205) resolves to free', async () => {
+  const db = mockDb({
+    subscriptionsError: { code: 'PGRST205', message: 'relation "public.subscriptions" does not exist' },
+    userPlan: 'free',
+  });
+  const tier = await fetchUserPlanTier(db as any, 'user-1', 'free');
+  assert.equal(tier, 'free');
+});
+
+test('missing subscriptions table (PGRST205) does not grant access even with stale paid users.plan', async () => {
+  // A paid users.plan value while the subscriptions table is absent can only be
+  // stale or hand-edited — no working checkout could write it. Must deny, not
+  // grant, and must not even read users.plan.
+  const db = mockDb({
+    subscriptionsError: { code: 'PGRST205', message: 'relation "public.subscriptions" does not exist' },
+    userPlan: 'starter',
+    userError: { code: '42703', message: 'column users.plan does not exist' },
+  });
+  const tier = await fetchUserPlanTier(db as any, 'user-1', 'free');
+  assert.equal(tier, 'free');
+});
+
+test('missing subscriptions table (42P01) also fails closed to free', async () => {
+  // 42P01 is the raw Postgres code for "relation does not exist"; some client
+  // wrappers surface it instead of the PostgREST PGRST205 wrapper.
+  const db = mockDb({
+    subscriptionsError: { code: '42P01', message: 'relation "subscriptions" does not exist' },
+    userPlan: 'ascent',
+  });
+  const tier = await fetchUserPlanTier(db as any, 'user-1', 'free');
+  assert.equal(tier, 'free');
+});
+
+test('an unsubscribed user (no rows, provisioning default) is denied', async () => {
+  // Table exists, zero subscription rows, users.plan is the 'free' sign-up
+  // default → free → dashboard denied.
+  const db = mockDb({ subscriptionsRows: [], userPlan: 'free' });
+  const tier = await fetchUserPlanTier(db as any, 'user-1', 'free');
+  assert.equal(tier, 'free');
+});
+
+test('a verified active Try It trial resolves to try_it (entitled)', async () => {
+  // Dodo has no 'trialing' status: a card trial arrives as status 'active' with
+  // current_period_end at the trial end, so it is entitled until that date.
+  const db = mockDb({
+    subscriptionsRows: [
+      { plan: 'try_it', status: 'active', current_period_end: '2026-10-20T00:00:00.000Z', created_at: '2026-10-13T00:00:00.000Z' },
+    ],
+    userPlan: 'free',
+  });
+  const tier = await fetchUserPlanTier(db as any, 'user-1', 'free', '2026-10-15T12:00:00.000Z');
+  assert.equal(tier, 'try_it');
+});
+
+test('an unexpected database error on subscriptions still fails closed', async () => {
+  const db = mockDb({
+    subscriptionsError: { code: '42501', message: 'permission denied for table subscriptions' },
+  });
+  await assert.rejects(
+    () => fetchUserPlanTier(db as any, 'user-1', 'free'),
+    (err: any) => err.code === '42501'
+  );
+});
+
+test('a normal active subscription row is still honoured', async () => {
+  const db = mockDb({
+    subscriptionsRows: [
+      { plan: 'apex', status: 'active', current_period_end: '2027-10-15T00:00:00.000Z', created_at: '2026-09-01T00:00:00.000Z' },
+    ],
+    userPlan: 'free',
+  });
+  const tier = await fetchUserPlanTier(db as any, 'user-1', 'free');
+  assert.equal(tier, 'apex');
+});
+
+test('an expired subscription row enforces free, not users.plan', async () => {
+  // Rule 2: if subscription rows exist but none are entitled, free wins over
+  // users.plan (closes the stale-plan gap).
+  const db = mockDb({
+    subscriptionsRows: [
+      { plan: 'starter', status: 'expired', current_period_end: '2026-09-30T00:00:00.000Z', created_at: '2026-08-01T00:00:00.000Z' },
+    ],
+    userPlan: 'starter',
+  });
+  const tier = await fetchUserPlanTier(db as any, 'user-1', 'free');
+  assert.equal(tier, 'free');
+});
+
+// ── 17. Webhook plan resolution never grants from an unknown product ───────
+// Regression for the entitlement fail-open: an unattributable webhook used to
+// be granted the cheapest paid tier. It must resolve to null so the handler
+// refuses to write an entitled subscription or billing row.
+
+process.env.DODO_PRODUCT_ID_APEX_MONTHLY = 'prod_apex_monthly';
+
+test('resolveSubscriptionPlan trusts checkout metadata plan_tier for a purchasable tier', () => {
+  assert.equal(resolveSubscriptionPlan({ plan_tier: 'starter' }, ''), 'starter');
+  assert.equal(resolveSubscriptionPlan({ plan_id: 'ascent' }, ''), 'ascent');
+});
+
+test('resolveSubscriptionPlan maps a known product id when metadata has no usable tier', () => {
+  assert.equal(resolveSubscriptionPlan({}, 'prod_apex_monthly'), 'apex');
+  assert.equal(resolveSubscriptionPlan({ plan_tier: 'free' }, 'prod_apex_monthly'), 'apex');
+});
+
+test('resolveSubscriptionPlan refuses an unknown product id instead of granting try_it', () => {
+  // The old behaviour returned 'try_it' here — handing a paid subscription to a
+  // product we do not sell. Null means the handler grants nothing.
+  assert.equal(resolveSubscriptionPlan({}, 'prod_unknown'), null);
+  assert.equal(resolveSubscriptionPlan(undefined, ''), null);
+  assert.equal(resolveSubscriptionPlan({}, ''), null);
+});
+
+test('resolveSubscriptionPlan never accepts free or junk metadata', () => {
+  assert.equal(resolveSubscriptionPlan({ plan_tier: 'free' }, ''), null);
+  assert.equal(resolveSubscriptionPlan({ plan_tier: 'pro' }, ''), null);
+  assert.equal(resolveSubscriptionPlan({ plan_tier: 'nonsense' }, 'prod_unknown'), null);
+  assert.equal(resolveSubscriptionPlan({ plan_tier: 42 }, ''), null);
 });
 

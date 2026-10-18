@@ -2,7 +2,7 @@ import { NextResponse } from 'next/server';
 import { createClient } from '@supabase/supabase-js';
 import DodoPayments from 'dodopayments';
 import type { Webhooks } from 'dodopayments/resources/webhooks/webhooks';
-import { isPaidPlan, getPlanTierByProductId, type PlanTier } from '@/config/plans';
+import { resolveSubscriptionPlan } from '@/config/plans';
 import { buildEventId, isUniqueViolation } from '@/utils/billing/format';
 import { isSubscriptionEntitled } from '@/utils/billing/entitlements';
 import { hashClaimToken } from '@/utils/billing/claim-token';
@@ -26,19 +26,6 @@ function makeAdminDb() {
     process.env.SUPABASE_SERVICE_ROLE_KEY || process.env.NEXT_PUBLIC_SUPABASE_ANON_KEY!,
     { auth: { persistSession: false } }
   );
-}
-
-function resolvePlanTier(metadata: Record<string, string | number | boolean> | undefined, productId: string): PlanTier {
-  const metaPlan = metadata?.plan_tier || metadata?.plan_id;
-  // Only purchasable tiers can own a subscription, so `free` is never accepted
-  // even though it is a valid PlanTier value.
-  if (typeof metaPlan === 'string' && isPaidPlan(metaPlan)) return metaPlan as PlanTier;
-
-  const byProduct = getPlanTierByProductId(productId);
-  if (byProduct) return byProduct;
-
-  // Unrecognised product: grant the cheapest paid tier rather than a higher one.
-  return 'try_it';
 }
 
 // A downgrade must never cut off access that another, still-paid subscription
@@ -167,10 +154,18 @@ async function handlePaymentSucceeded(
   // fils KWD) — store it verbatim; display converts via Intl fraction digits.
   const eventId = buildEventId(event.type, { paymentId: data.payment_id || '' });
 
+  const paidPlan = resolveSubscriptionPlan(metadata, '');
+  if (!paidPlan) {
+    // We cannot attribute this payment to a purchasable plan; recording it as
+    // `free` would be wrong and there is nothing to grant.
+    console.error('[DODO_WEBHOOK] payment.succeeded for unrecognised plan, skipping', data.subscription_id || '');
+    return;
+  }
+
   const { error: insertError } = await supabase.from('billing_history').insert({
     user_id: userId,
     subscription_id: data.subscription_id || null,
-    plan: resolvePlanTier(metadata, ''),
+    plan: paidPlan,
     amount: data.total_amount ?? 0,
     currency: (data.currency || 'usd').toLowerCase(),
     status: 'paid',
@@ -197,7 +192,7 @@ async function handleSubscriptionEvent(
   const claimToken = typeof metadata.claim_token === 'string' ? metadata.claim_token : null;
   const subscriptionId = data.subscription_id;
   const productId = data.product_id || '';
-  const planTier = resolvePlanTier(metadata, productId);
+  const planTier = resolveSubscriptionPlan(metadata, productId);
   const nowIso = new Date().toISOString();
 
   // Checkout-first flow: no user_id yet, but we have attempt_id or claim_token.
@@ -252,9 +247,20 @@ async function handleSubscriptionEvent(
     return;
   }
 
+  // Entitlement must come from a plan we configured and a session we own. If
+  // the event carries no user_id, or we cannot attribute it to a purchasable
+  // plan, refuse: never fabricate a paid `subscriptions` row from an unknown
+  // product id or absent metadata.
+  if (!userId || planTier === null) {
+    if (planTier === null) {
+      console.error('[DODO_WEBHOOK] Unrecognised product/plan, refusing to grant entitlement', subscriptionId);
+    }
+    return;
+  }
+
   const upsertRow = {
     subscription_id: subscriptionId,
-    user_id: userId || '',
+    user_id: userId,
     plan: planTier,
     billing_cycle: typeof metadata.billing_cycle === 'string' ? metadata.billing_cycle : 'monthly',
     current_period_end: data.next_billing_date || null,

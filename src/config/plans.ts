@@ -131,6 +131,27 @@ export function getPlanTierByProductId(productId: string): PlanTier | null {
   return null;
 }
 
+/**
+ * Resolve which purchasable plan a Dodo webhook is entitled to grant, from the
+ * checkout metadata we attached and, failing that, the product id we configured.
+ *
+ * Returns `null` when neither identifies a purchasable tier. Callers MUST treat
+ * `null` as "do not grant" — the previous behaviour fell back to `try_it` for an
+ * unrecognised product, which handed a paid subscription to any event we could
+ * not attribute to a real product. Never infer entitlement from an unknown id.
+ */
+export function resolveSubscriptionPlan(
+  metadata: Record<string, string | number | boolean> | undefined,
+  productId: string
+): PlanTier | null {
+  // Only purchasable tiers can own a subscription, so `free` is never accepted
+  // even though it is a valid PlanTier value.
+  const metaPlan = metadata?.plan_tier ?? metadata?.plan_id;
+  if (typeof metaPlan === 'string' && isPaidPlan(metaPlan)) return metaPlan as PlanTier;
+
+  return getPlanTierByProductId(productId);
+}
+
 export function getPlanConfig(plan: string | null | undefined): PlanLimits {
   const p = (plan || 'free').toLowerCase();
   if (p === 'apex') return PLAN_CONFIGS.apex;

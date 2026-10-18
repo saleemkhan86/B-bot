@@ -99,9 +99,19 @@ export async function fetchUserPlanTier(
     .eq('user_id', userId)
     .order('created_at', { ascending: false });
 
-  // Fail closed: an unreadable subscriptions table must not silently grant
-  // paid limits from users.plan.
-  if (error) throw error;
+  // The subscriptions table may not exist yet (e.g. production before the
+  // billing migration runs). PostgREST reports PGRST205, and raw Postgres
+  // reports 42P01, for a missing relation. That is a schema-not-provisioned
+  // state, NOT evidence of an entitled subscriber, so we fail closed to the
+  // free tier instead of trusting `users.plan`: no working checkout could have
+  // set a paid `users.plan` while the subscriptions table is absent, so a paid
+  // value here would only be stale or hand-edited data. Any other error still
+  // propagates so callers fail closed rather than guessing.
+  if (error) {
+    const missingTable = error.code === 'PGRST205' || error.code === '42P01';
+    if (!missingTable) throw error;
+    return 'free';
+  }
 
   const rows = data || [];
   const entitled = findEntitledPlan(rows, nowIso);
