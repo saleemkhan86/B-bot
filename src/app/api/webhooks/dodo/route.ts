@@ -21,11 +21,12 @@ const HANDLED_EVENT_TYPES = new Set([
 ]);
 
 function makeAdminDb() {
-  return createClient(
-    process.env.NEXT_PUBLIC_SUPABASE_URL!,
-    process.env.SUPABASE_SERVICE_ROLE_KEY || process.env.NEXT_PUBLIC_SUPABASE_ANON_KEY!,
-    { auth: { persistSession: false } }
-  );
+  const url = process.env.NEXT_PUBLIC_SUPABASE_URL;
+  const key = process.env.SUPABASE_SERVICE_ROLE_KEY;
+  if (!url || !key) {
+    throw new Error('[dodo/webhook] NEXT_PUBLIC_SUPABASE_URL or SUPABASE_SERVICE_ROLE_KEY is not configured');
+  }
+  return createClient(url, key, { auth: { persistSession: false } });
 }
 
 // A downgrade must never cut off access that another, still-paid subscription

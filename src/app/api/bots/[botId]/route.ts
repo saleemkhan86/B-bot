@@ -129,24 +129,24 @@ export async function DELETE(req: NextRequest, { params }: RouteParams) {
     }
 
     // 1. Clean up website_data (vector embeddings)
-    await supabase
+    await supabaseAdmin
       .from('website_data')
       .delete()
       .eq('bot_id', botId);
 
     // 2. Clean up chat messages and sessions
-    await supabase
+    await supabaseAdmin
       .from('chat_messages')
       .delete()
       .eq('bot_id', botId);
 
-    await supabase
+    await supabaseAdmin
       .from('chat_sessions')
       .delete()
       .eq('bot_id', botId);
 
     // 3. Delete the bot record
-    const { error: deleteErr } = await supabase
+    const { error: deleteErr } = await supabaseAdmin
       .from('bots')
       .delete()
       .eq('id', botId)

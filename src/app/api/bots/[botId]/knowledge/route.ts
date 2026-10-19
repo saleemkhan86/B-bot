@@ -1,6 +1,8 @@
 import { NextResponse } from 'next/server';
 import { createClient } from '@supabase/supabase-js';
 import { createClient as createServerClient } from '@/utils/supabase/server';
+import { supabaseAdmin } from '@/utils/supabase/admin';
+import { resolveBotAccess } from '@/utils/access';
 
 export const dynamic = 'force-dynamic';
 
@@ -30,7 +32,7 @@ export async function GET(
       return NextResponse.json({ error: 'Missing botId parameter' }, { status: 400, headers: corsHeaders });
     }
 
-    // Authenticate user and verify ownership
+    // Authenticate user and verify ownership (knowledge management is owner-only)
     const supabase = await createServerClient();
     const { data: { user } } = await supabase.auth.getUser();
 
@@ -38,20 +40,17 @@ export async function GET(
       return NextResponse.json({ error: 'Unauthorized' }, { status: 401, headers: corsHeaders });
     }
 
-    // Verify bot ownership
-    const { data: bot, error: botErr } = await supabase
-      .from('bots')
-      .select('id')
-      .eq('id', botId)
-      .eq('user_id', user.id)
-      .single();
-
-    if (botErr || !bot) {
+    // Verify bot access and owner role
+    const access = await resolveBotAccess(botId, user.id);
+    if (!access) {
       return NextResponse.json({ error: 'Bot not found' }, { status: 404, headers: corsHeaders });
+    }
+    if (access.role !== 'owner') {
+      return NextResponse.json({ error: 'Only the workspace owner can view bot knowledge.' }, { status: 403, headers: corsHeaders });
     }
 
     const url = process.env.NEXT_PUBLIC_SUPABASE_URL;
-    const key = process.env.SUPABASE_SERVICE_ROLE_KEY || process.env.NEXT_PUBLIC_SUPABASE_ANON_KEY;
+    const key = process.env.SUPABASE_SERVICE_ROLE_KEY;
     if (!url || !key) {
       return NextResponse.json({ error: 'Database configuration missing' }, { status: 500, headers: corsHeaders });
     }

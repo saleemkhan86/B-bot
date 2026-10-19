@@ -3,6 +3,7 @@ import { createServerClient } from '@supabase/ssr';
 import { cookies } from 'next/headers';
 import { getPlanConfig } from '@/config/plans';
 import { fetchUserPlanTier } from '@/utils/billing/entitlements';
+import { resolveBotAccess } from '@/utils/access';
 
 export const dynamic = 'force-dynamic';
 
@@ -128,25 +129,29 @@ export async function POST(req: Request) {
       );
     }
 
-    // Verify bot ownership
-    const { data: bot, error: botErr } = await authSupabase
-      .from('bots')
-      .select('id')
-      .eq('id', botId)
-      .eq('user_id', user.id)
-      .single();
-
-    if (botErr || !bot) {
+    // Verify bot access and owner role (upload is owner-only)
+    const access = await resolveBotAccess(botId, user.id);
+    if (!access) {
       return NextResponse.json(
         { error: 'Bot not found or you do not have permission to upload to this bot.' },
         { status: 404, headers: corsHeaders }
       );
     }
+    if (access.role !== 'owner') {
+      return NextResponse.json(
+        { error: 'Only the workspace owner can upload knowledge.' },
+        { status: 403, headers: corsHeaders }
+      );
+    }
 
     // ── 2. Create Service Role client to bypass RLS ─────────────────────────
-    const supabaseAdminKey = process.env.SUPABASE_SERVICE_ROLE_KEY || 
-                              process.env.NEXT_PUBLIC_SUPABASE_ANON_KEY || 
-                              process.env.NEXT_PUBLIC_SUPABASE_PUBLISHABLE_KEY!;
+    const supabaseAdminKey = process.env.SUPABASE_SERVICE_ROLE_KEY;
+    if (!supabaseAdminKey) {
+      return NextResponse.json(
+        { error: 'Database configuration missing' },
+        { status: 500, headers: corsHeaders }
+      );
+    }
 
     const adminSupabase = createServerClient(
       process.env.NEXT_PUBLIC_SUPABASE_URL!,

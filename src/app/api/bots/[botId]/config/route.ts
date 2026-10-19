@@ -1,5 +1,5 @@
 import { NextRequest, NextResponse } from 'next/server';
-import { createClient } from '@/utils/supabase/server';
+import { supabaseAdmin } from '@/utils/supabase/admin';
 
 export const dynamic = 'force-dynamic';
 
@@ -20,9 +20,10 @@ export async function OPTIONS() {
 export async function GET(req: NextRequest, { params }: RouteParams) {
   try {
     const { botId } = await params;
-    const supabase = await createClient();
 
-    const { data: bot, error } = await supabase
+    // Public endpoint called by embed widget without authentication.
+    // Use service-role client to bypass RLS; returns only branding fields.
+    const { data: bot, error } = await supabaseAdmin
       .from('bots')
       .select('name, primary_color, bubble_color, container_background, logo_url, launcher_style, remove_branding')
       .eq('id', botId)

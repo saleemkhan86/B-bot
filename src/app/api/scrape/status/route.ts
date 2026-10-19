@@ -1,5 +1,7 @@
 import { NextResponse } from 'next/server';
 import { createClient } from '@supabase/supabase-js';
+import { createClient as createUserClient } from '@/utils/supabase/server';
+import { resolveBotAccess } from '@/utils/access';
 
 export const dynamic = 'force-dynamic';
 
@@ -23,8 +25,16 @@ export async function GET(req: Request) {
     const jobId = searchParams.get('jobId') || searchParams.get('job_id');
     const botId = searchParams.get('botId') || searchParams.get('bot_id');
 
+    // Ingestion job rows carry a tenant's URLs and crawl progress, so this route
+    // cannot stay open: an unauthenticated caller could enumerate any job by id.
+    const auth = await createUserClient();
+    const { data: { user }, error: userError } = await auth.auth.getUser();
+    if (userError || !user) {
+      return NextResponse.json({ error: 'Unauthorized' }, { status: 401, headers: corsHeaders });
+    }
+
     const url = process.env.NEXT_PUBLIC_SUPABASE_URL;
-    const key = process.env.SUPABASE_SERVICE_ROLE_KEY || process.env.NEXT_PUBLIC_SUPABASE_ANON_KEY;
+    const key = process.env.SUPABASE_SERVICE_ROLE_KEY;
     if (!url || !key) {
       return NextResponse.json({ error: 'Database configuration missing' }, { status: 500, headers: corsHeaders });
     }
@@ -36,10 +46,18 @@ export async function GET(req: Request) {
       if (error || !job) {
         return NextResponse.json({ error: 'Ingestion job not found' }, { status: 404, headers: corsHeaders });
       }
+      const access = await resolveBotAccess(job.bot_id, user.id);
+      if (!access) {
+        return NextResponse.json({ error: 'Ingestion job not found' }, { status: 404, headers: corsHeaders });
+      }
       return NextResponse.json({ job }, { status: 200, headers: corsHeaders });
     }
 
     if (botId) {
+      const access = await resolveBotAccess(botId, user.id);
+      if (!access) {
+        return NextResponse.json({ error: 'Bot not found' }, { status: 404, headers: corsHeaders });
+      }
       const { data: jobs } = await db
         .from('ingestion_jobs')
         .select('*')
